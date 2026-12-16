@@ -17,6 +17,8 @@ export interface EnrollmentStart {
   verification_uri: string;
   verification_uri_complete?: string;
   key_fingerprint?: string;
+  /** How many of the capabilities are ticked when the approval page opens (an older LumoAuth does not say). */
+  pre_ticked?: number;
   expires_in: number;
   interval: number;
 }
@@ -81,6 +83,7 @@ export async function startEnrollment(
         verification_uri_complete:
           typeof b.verification_uri_complete === 'string' && /^https:\/\//.test(b.verification_uri_complete) ? b.verification_uri_complete : undefined,
         key_fingerprint: typeof b.key_fingerprint === 'string' ? b.key_fingerprint : undefined,
+        pre_ticked: Number.isInteger(b.pre_ticked) && b.pre_ticked >= 0 ? b.pre_ticked : undefined,
         expires_in: typeof b.expires_in === 'number' && b.expires_in > 0 ? b.expires_in : 900,
         interval: typeof b.interval === 'number' && b.interval > 0 ? b.interval : 5,
       };

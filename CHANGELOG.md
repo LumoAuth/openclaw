@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Fixed:** `doctor` (and `openclaw security audit`) no longer counts a value that `openclaw.json` takes from a
+  variable (`${OPENAI_API_KEY}`) or a SecretRef as a plaintext secret. Only secrets that are written in
+  `openclaw.json`, or in a file that it includes, count.
+- **Fixed:** setup no longer says how many capabilities the preset ticks, because the approval page starts with
+  fewer: only those that just read. Setup now shows the number that LumoAuth reports for the page, when LumoAuth
+  reports it.
+
 ## 0.1.1 — 2026-11-20
 
 - Ready for ClawHub: `package.json` declares the OpenClaw release that the plugin is built and tested against (`openclaw.build.openclawVersion`: 2026.11.5), which ClawHub requires.

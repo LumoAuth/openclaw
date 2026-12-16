@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { GuardConfig } from './config.ts';
 import { DEFAULT_HOOK_TIMEOUT_MS, PLUGIN_ID } from './guard.ts';
 import { GuardHome, IS_POSIX } from './guard-home.ts';
@@ -191,20 +191,55 @@ function checkHookTimeout(o: DoctorOptions, config: GuardConfig | null): DoctorC
 
 const SECRET_KEY_NAME = /(api[_-]?key|apikey|token|secret|password|passwd|credential|private[_-]?key)$/i;
 
-function countPlaintextInConfig(value: unknown, keyName = '', depth = 0): number {
+/** `${VAR}` or `${VAR:-default}`, as OpenClaw reads it (anywhere in a value), or a bare `$VAR`. */
+const ENV_REFERENCE = /\$\{[A-Z_][A-Z0-9_]*(?::-[^}]*)?\}|^\$[A-Z_][A-Z0-9_]*$/;
+
+/**
+ * The text of openclaw.json and the files that it includes, or undefined when openclaw.json cannot be read.
+ * OpenClaw hands plugins the resolved config, where `${OPENAI_API_KEY}` and SecretRefs are already values. Only the
+ * files say whether a value was written there. They are searched as text: OpenClaw's JSON5 needs no parser for that.
+ */
+function configFileText(configPath: string): string | undefined {
+  const texts: string[] = [];
+  const seen = new Set<string>();
+  const read = (path: string): void => {
+    if (seen.has(path) || seen.size >= 50) return;
+    seen.add(path);
+    let text: string;
+    try {
+      text = readFileSync(path, 'utf8');
+    } catch {
+      return;
+    }
+    texts.push(text);
+    for (const m of text.matchAll(/["']?\$include["']?\s*:\s*(\[[^\]]*\]|"[^"\n]*"|'[^'\n]*')/g)) {
+      for (const f of m[1]!.matchAll(/"([^"\n]+)"|'([^'\n]+)'/g)) read(resolve(dirname(path), (f[1] ?? f[2])!));
+    }
+  };
+  read(configPath);
+  return texts.length ? texts.join('\n') : undefined;
+}
+
+/** Whether a value of the resolved config is written in the config files (as a string, or as the default of a reference). */
+function isWrittenIn(text: string, value: string): boolean {
+  const escaped = JSON.stringify(value).slice(1, -1);
+  return [`"${escaped}"`, `"${value}"`, `'${value}'`, `'${escaped}'`, `:-${value}}`].some((form) => text.includes(form));
+}
+
+function countPlaintextInConfig(value: unknown, fileText: string | undefined, keyName = '', depth = 0): number {
   if (depth > 20 || value === null || value === undefined) return 0;
   if (typeof value === 'string') {
     if (!SECRET_KEY_NAME.test(keyName)) return 0;
     const v = value.trim();
-    if (v === '' || /^\$\{?[A-Z_][A-Z0-9_]*\}?$/.test(v) || v.startsWith('secret://') || v.startsWith('env:')) return 0;
-    return 1;
+    if (v === '' || ENV_REFERENCE.test(v) || v.startsWith('secret://') || v.startsWith('env:')) return 0;
+    return fileText === undefined || isWrittenIn(fileText, value) ? 1 : 0;
   }
-  if (Array.isArray(value)) return value.reduce((n, v) => n + countPlaintextInConfig(v, keyName, depth + 1), 0);
+  if (Array.isArray(value)) return value.reduce((n, v) => n + countPlaintextInConfig(v, fileText, keyName, depth + 1), 0);
   if (typeof value === 'object') {
     // A SecretRef ({ source, id }) is not plaintext.
     const rec = value as Record<string, unknown>;
     if (typeof rec.source === 'string' && typeof rec.id === 'string') return 0;
-    return Object.entries(rec).reduce((n, [k, v]) => n + countPlaintextInConfig(v, k, depth + 1), 0);
+    return Object.entries(rec).reduce((n, [k, v]) => n + countPlaintextInConfig(v, fileText, k, depth + 1), 0);
   }
   return 0;
 }
@@ -219,14 +254,15 @@ function countPlaintextInDotenv(path: string): number {
   let n = 0;
   for (const line of text.split(/\r?\n/)) {
     const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
-    if (m && /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)/i.test(m[1]!) && m[2]!.replace(/^['"]|['"]$/g, '').trim() !== '') n++;
+    const value = m ? m[2]!.replace(/^['"]|['"]$/g, '').trim() : '';
+    if (m && /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)/i.test(m[1]!) && value !== '' && !ENV_REFERENCE.test(value)) n++;
   }
   return n;
 }
 
 function checkPlaintext(o: DoctorOptions): DoctorCheck {
   const id = 'secrets.plaintext';
-  const inConfig = countPlaintextInConfig(o.hostConfig);
+  const inConfig = countPlaintextInConfig(o.hostConfig, configFileText(o.paths.configPath));
   const envPath = join(o.paths.stateDir, '.env');
   const inEnv = countPlaintextInDotenv(envPath);
   if (inConfig > 0) {

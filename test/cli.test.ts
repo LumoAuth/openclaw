@@ -33,6 +33,7 @@ beforeEach(() => {
   mock.enrollmentPoll = [];
   mock.enrollmentStartReply = undefined;
   mock.enrollmentFingerprint = undefined;
+  mock.enrollmentPreTicked = undefined;
 });
 afterEach(() => m.cleanup());
 
@@ -106,6 +107,21 @@ describe('setup', () => {
 
     // Self-test receipt.
     assert.ok(mock.receipts.some((r) => r.tool === 'lumoauth.selftest' && r.decision === 'allowed'));
+  });
+
+  test('the number of ticked capabilities is the one LumoAuth reports, never the preset\'s own count', async () => {
+    mock.enrollmentPreTicked = 12;
+    let d = deps();
+    await setupCommand(d, { url: `${ORIGIN}/orgs/acme`, yes: true });
+    const asked = mock.enrollmentsStarted.at(-1).capabilities.length;
+    assert.ok(d.io.text().includes(`The page opens with 12 of ${asked} capabilities ticked.`), d.io.text());
+    assert.equal(d.io.text().match(/\d+ of \d+ capabilities/g)!.length, 1, 'one number only');
+
+    mock.enrollmentPreTicked = undefined;
+    d = deps();
+    await setupCommand(d, { url: `${ORIGIN}/orgs/acme`, yes: true, force: true });
+    assert.doesNotMatch(d.io.text(), /capabilities ticked/, 'an older LumoAuth does not say how many');
+    assert.ok(d.io.text().includes(`${asked} capabilities to choose from`));
   });
 
   test('without a config writer it prints the exact openclaw config set commands', async () => {
@@ -224,6 +240,45 @@ describe('status, doctor, lock, unlock, reset', () => {
     assert.match(plain.finding, /1 secret value/);
     assert.equal(checks.find((c) => c.id === 'fs.permissions')!.level, 'warn');
     assert.ok(!d.io.text().includes('sk-live-secret') && !d.io.text().includes('sk-in-config'));
+  });
+
+  test('doctor: a value that openclaw.json takes from a variable or a SecretRef is not plaintext', async () => {
+    setUpGuard(m.guardHome, mock);
+    // OpenClaw hands the plugin the resolved config: the references are values already.
+    const resolved = {
+      models: { providers: { openai: { apiKey: 'sk-from-env' }, other: { apiKey: 'sk-from-ref' }, proxy: { token: 'Bearer sk-from-env' }, local: { apiKey: '${NOT_SET}' } } },
+    };
+    const configPath = join(m.stateDir, 'openclaw.json');
+    const authored = `{
+      // JSON5, as OpenClaw reads it
+      models: { providers: {
+        openai: { apiKey: "\${OPENAI_API_KEY}" },
+        other: { apiKey: { source: "env", provider: "default", id: "OTHER_KEY" } },
+        proxy: { token: 'Bearer \${OPENAI_API_KEY}' },
+        local: { apiKey: '\${NOT_SET}' },
+      } },
+      $include: ["./more.json5"],
+    }`;
+    const plaintext = async (config: any) => (await doctorCommand(deps({}, config), { offline: true })).find((c) => c.id === 'secrets.plaintext')!;
+    writeFileSync(configPath, authored, { mode: 0o600 });
+    assert.equal((await plaintext(resolved)).level, 'ok');
+
+    // Secrets that are written down still count: in openclaw.json, as a default, and in an included file.
+    writeFileSync(configPath, authored.replace('"${OPENAI_API_KEY}"', "'sk-written'").replace('"OTHER_KEY"', '"OTHER_KEY" /* "sk-written" */'), { mode: 0o600 });
+    writeFileSync(join(m.stateDir, 'more.json5'), '{ gateway: { auth: { token: "in-include", password: "${GW_PASSWORD:-in-default}" } } }', { mode: 0o600 });
+    const found = await plaintext({
+      models: { providers: { ...resolved.models.providers, openai: { apiKey: 'sk-written' } } },
+      gateway: { auth: { token: 'in-include', password: 'in-default' } },
+    });
+    assert.equal(found.level, 'warn');
+    assert.match(found.finding, /holds 3 secret value/);
+  });
+
+  test('doctor: a reference in the state .env is not a secret value', async () => {
+    setUpGuard(m.guardHome, mock);
+    writeFileSync(join(m.stateDir, '.env'), 'OPENAI_API_KEY=${SHARED_KEY}\n', { mode: 0o600 });
+    const checks = await doctorCommand(deps(), { offline: true });
+    assert.equal(checks.find((c) => c.id === 'secrets.plaintext')!.level, 'ok');
   });
 
   test('doctor: a disabled plugin, a short hook timeout with LumoAuth approvals', async () => {

@@ -70,6 +70,8 @@ export class MockLumoAuth {
   enrollmentStartReply: Reply | undefined;
   /** When set, the start answer reports this fingerprint. */
   enrollmentFingerprint: string | undefined;
+  /** What the start answer says about the ticks of the approval page; undefined like an older LumoAuth. */
+  enrollmentPreTicked: number | undefined;
   approvedCapabilities = ['files:read', 'files:write', 'web:search'];
   tokenCount = 0;
   private readonly tokens = new Map<string, { agentId: string; jkt: string }>();
@@ -299,6 +301,7 @@ export class MockLumoAuth {
         verification_uri: `${ORIGIN}/orgs/${ORG}/portal/agents/enroll`,
         verification_uri_complete: `${ORIGIN}/orgs/${ORG}/portal/agents/enroll?code=BCDF-GHJK`,
         key_fingerprint: this.enrollmentFingerprint ?? [0, 4, 8, 12].map((i) => fp.slice(i, i + 4)).join('-'),
+        pre_ticked: this.enrollmentPreTicked,
         expires_in: 900,
         interval: 5,
       },

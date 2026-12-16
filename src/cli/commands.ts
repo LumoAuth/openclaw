@@ -204,8 +204,8 @@ export async function setupCommand(deps: CommandDeps, opts: SetupOptions): Promi
   const approvals = (opts.approvals?.trim().toLowerCase() || 'auto') as GuardConfig['approvals'];
   if (!['auto', 'lumoauth', 'host', 'off'].includes(approvals)) throw new CliError('--approvals must be auto, lumoauth, host or off.');
   const checklist = capabilityChecklist(preset, servers);
-  io.out(`  ${s.green('✓')} Preset ${s.bold(preset)}: ${checklist.filter((c) => c.checked).length} of ${checklist.length} capabilities ticked; approvals: ${approvals}`);
-  io.out(s.dim('    You can change the ticks on the approval page, and later in LumoAuth.'));
+  io.out(`  ${s.green('✓')} Preset ${s.bold(preset)}: ${checklist.length} capabilities to choose from; approvals: ${approvals}`);
+  io.out(s.dim('    The approval page starts with those ticked that only read. You tick what else the agent may do without asking.'));
   io.out();
 
   // Step 3: key.
@@ -247,6 +247,8 @@ export async function setupCommand(deps: CommandDeps, opts: SetupOptions): Promi
   io.out(`  Open this page, sign in, and approve:`);
   io.out(`    ${s.cyan(start.verification_uri_complete ?? start.verification_uri)}`);
   io.out(`  Check that the page shows code ${s.bold(start.user_code)} and key fingerprint ${s.bold(fingerprint)}.`);
+  // Only LumoAuth knows what its page ticks: it reads each capability itself and may tick fewer than the preset asks for.
+  if (start.pre_ticked !== undefined) io.out(`  The page opens with ${start.pre_ticked} of ${checklist.length} capabilities ticked. You can change the ticks there, and later in LumoAuth.`);
   io.out(s.dim('  Approve only if you ran this command yourself just now.'));
 
   let frame = 0;

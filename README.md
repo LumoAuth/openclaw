@@ -93,7 +93,7 @@ Step 4 of 4  Approve the agent in LumoAuth
 ### 3. Approve the agent in LumoAuth
 
 Open the link and sign in. Check that the page shows the same code and key fingerprint as your terminal.
-The page lists the capabilities that the preset ticked. Change the ticks if you like, then approve.
+The page lists the capabilities that the Guard asks for. The ones of your preset that only read data start ticked. Every other one starts unticked, also when the preset includes it. Tick what the agent may do without asking, then approve.
 
 > **Approve only an agent that you set up yourself, just now.**
 > If someone sends you a code or a link, deny it. Approving it would give their machine access to your organization in your name.
@@ -188,16 +188,16 @@ If a capability is missing, the message tells the owner which one to add, with a
 
 ## Presets
 
-Setup sends LumoAuth a checklist of capabilities. The preset sets which boxes start ticked.
-You can change the ticks on the approval page, and later in LumoAuth.
+Setup sends LumoAuth a checklist of capabilities, and the preset says which of them you intend to allow.
+On the approval page, only the ones that just read data start ticked. You tick the others there, or later in LumoAuth.
 
-| Preset | Allowed without asking |
+| Preset | Meant to run without asking |
 |---|---|
 | `observer` | Reading files, web search and pages, memory, sessions, media and skills. The read-only tools of each MCP server. |
 | `assistant` (default) | Everything in `observer`, plus writing files and memory, goals and tasks, widgets, and generating media. The read and write tools of each MCP server. |
 | `builder` | Everything in `assistant`, plus shell commands, code, background processes, sub-agents and the browser. |
 
-No preset ticks sending messages, scheduled jobs, device control, stored secrets, host administration or skill changes.
+No preset includes sending messages, scheduled jobs, device control, stored secrets, host administration or skill changes.
 You grant those on purpose.
 
 ## Approvals
