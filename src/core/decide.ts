@@ -101,14 +101,20 @@ export function decide(input: DecisionInput): Decision {
   const c = input.classification;
   const granted = input.serverAllowed ?? anyCovers(snap.capabilities, c.capability);
   if (granted) {
-    if (input.tainted && config.taint.enabled) {
-      const esc = config.taint.escalate;
-      if (esc.includes(c.risk) || (esc.includes('egress') && c.egress === true) || c.persistsInstructions === true) {
-        return approval('tainted', config);
-      }
-    }
+    if (taintEscalates(input)) return approval('tainted', config);
     return { outcome: 'allow', reason: 'granted' };
   }
   if (config.onUngranted === 'block') return block('not_granted');
+  // Step 6: taint outranks "not granted", so a remembered answer (which only
+  // covers not_granted approvals, §6.4) never lets a tainted call through.
+  if (taintEscalates(input)) return approval('tainted', config);
   return approval('not_granted', config);
+}
+
+/** SPEC §6.1 steps 5 and 6: the taint test. */
+function taintEscalates(input: DecisionInput): boolean {
+  if (!input.tainted || !input.config.taint.enabled) return false;
+  const c = input.classification;
+  const esc = input.config.taint.escalate;
+  return esc.includes(c.risk) || (esc.includes('egress') && c.egress === true) || c.persistsInstructions === true;
 }

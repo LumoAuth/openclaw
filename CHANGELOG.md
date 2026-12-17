@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Security:** after the agent read untrusted content, an earlier "Allow always" for a capability that is not
+  granted no longer lets a call through without asking. Taint now applies to capabilities that are not granted
+  too, so such a call asks every time, with the reason "After the agent read untrusted content". This follows
+  the LumoAuth Guard contract: taint approvals are never remembered.
 - **Fixed:** `doctor` (and `openclaw security audit`) no longer counts a value that `openclaw.json` takes from a
   variable (`${OPENAI_API_KEY}`) or a SecretRef as a plaintext secret. Only secrets that are written in
   `openclaw.json`, or in a file that it includes, count.

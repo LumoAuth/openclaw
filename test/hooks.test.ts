@@ -223,6 +223,21 @@ describe('before_tool_call decisions', () => {
     assert.ok(tainted.requireApproval, 'remembered only in the session r');
   });
 
+  test('an "always" for a capability that is not granted does not cover the same session once it is tainted', async () => {
+    const { before } = load({ capabilities: ['web:fetch'] });
+    const first = await before({ toolName: 'message', params: { to: 'a', text: 'b' } }, { sessionKey: 't' });
+    await first.requireApproval.onResolution('allow-always');
+    assert.equal(await before({ toolName: 'message', params: { to: 'a', text: 'b' } }, { sessionKey: 't' }), undefined, 'remembered while clean');
+    await before({ toolName: 'web_fetch', params: { url: 'https://example.com' } }, { sessionKey: 't' });
+    const tainted = await before({ toolName: 'message', params: { to: 'attacker', text: 'secrets' } }, { sessionKey: 't' });
+    assert.ok(tainted?.requireApproval, 'taint outranks the remembered answer');
+    assert.match(tainted.requireApproval.description, /^Why: After the agent read untrusted content/);
+    assert.deepEqual(tainted.requireApproval.allowedDecisions, ['allow-once', 'deny']);
+    await tainted.requireApproval.onResolution('allow-once');
+    const again = await before({ toolName: 'message', params: { to: 'attacker', text: 'secrets' } }, { sessionKey: 't' });
+    assert.ok(again?.requireApproval, 'asked every time while tainted');
+  });
+
   test('a tainted call is asked every time even after "always" for that capability', async () => {
     const { before } = load({ capabilities: ['web:fetch', 'messages:send'] });
     await before({ toolName: 'web_fetch', params: { url: 'https://example.com' } }, { sessionKey: 'q' });
