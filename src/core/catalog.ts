@@ -12,6 +12,8 @@ export interface CatalogTool {
   patchArgs?: string[];
   ingestsUntrusted?: boolean;
   egress?: boolean;
+  /** SPEC §4.2: the result carries only public content or nothing about the owner. */
+  publicResult?: boolean;
   persistsInstructions?: boolean;
   hardRule?: 'deny' | 'approve';
   hardRuleActions?: {

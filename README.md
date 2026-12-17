@@ -155,7 +155,7 @@ You still approve the agent in LumoAuth: setup prints the link and waits for you
 | **Its own integrity** | The agent cannot read the Guard's key, change OpenClaw's or the Guard's settings, install or remove plugins, or run `openclaw plugins`, `openclaw config` or `openclaw lumoauth`. No setting, capability or approval removes these rules. |
 | **Secrets on disk** | SSH keys, cloud credentials (`~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`), package registry tokens, browser profiles and OpenClaw's credential store are blocked. `.env` files, `*.pem` and `*.key` files need your approval. The same rules apply to paths that MCP and plugin tools receive, such as a filesystem MCP server. |
 | **Persistence** | Writing to shell start-up files (`~/.bashrc`, `~/.zshrc`), autostart entries, systemd user units and LaunchAgents needs your approval. So do crontab edits and `at` jobs. |
-| **Untrusted input** | Some tools bring in text that other people wrote: web pages, search results, PDFs, images and messages. After such a tool runs, actions that send data out need your approval for 30 minutes, even when they are granted. |
+| **Untrusted input** | Some tools bring in text that other people wrote: web pages, search results, PDFs, images and messages. After such a tool runs, actions that send data out need your approval for 30 minutes, even when they are granted. `web_fetch` counts as sending data out when the session has also read your files, memory or other private data, because a web address can carry that data. Browsing alone never asks. |
 | **Memory and skills** | While the session holds untrusted input, writing standing instructions needs approval. Creating or changing a skill always needs approval. File tools may read the skills in OpenClaw's state directory, but never change them. |
 | **Identity** | The agent signs in to LumoAuth with its own key pair (`private_key_jwt`) and sender-constrained tokens (DPoP). There is no shared secret. |
 | **Stop switch** | Suspend or delete the agent in LumoAuth, and every tool call stops within a minute. On the machine, `openclaw lumoauth lock` stops them at once. |
@@ -312,7 +312,7 @@ The directory is readable only by your user (mode `0700`, files `0600`), and the
 | `decisionMode` | `local` | `local` checks capabilities on this machine and works on every plan. `server` asks LumoAuth's Ask API for each call. |
 | `taint.enabled` | `true` | Ask before sending data out after untrusted input. |
 | `taint.windowSeconds` | `1800` | How long a session counts as holding untrusted input. |
-| `taint.escalate` | `["external"]` | Risks that need approval after untrusted input. The strict choice is `["external", "execute", "egress"]`. |
+| `taint.escalate` | `["external"]` | Risks that need approval after untrusted input. Add `egress` to make `web_fetch` ask after untrusted input even when the session has read no private data. The strict choice is `["external", "execute", "egress"]`. |
 | `refreshSeconds` | `60` | How often the Guard reloads the agent's capabilities (30 to 600). |
 | `offlineGraceSeconds` | `300` | How long the last capabilities stay valid while LumoAuth cannot be reached (0 to 3600). |
 | `receipts` | `true` | Send an audit receipt for each decision. |

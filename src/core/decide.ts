@@ -29,6 +29,8 @@ export interface DecisionInput {
   /** null: no snapshot. */
   snapshot: SnapshotView | null;
   tainted: boolean;
+  /** SPEC §6.3: the session ran a tool without publicResult within the taint window. */
+  holdsPrivateData?: boolean;
   config: DecisionConfig;
   /**
    * Server mode (§6.2): the Ask API's answer for the capability; undefined
@@ -116,5 +118,7 @@ function taintEscalates(input: DecisionInput): boolean {
   if (!input.tainted || !input.config.taint.enabled) return false;
   const c = input.classification;
   const esc = input.config.taint.escalate;
-  return esc.includes(c.risk) || (esc.includes('egress') && c.egress === true) || c.persistsInstructions === true;
+  if (esc.includes(c.risk) || c.persistsInstructions === true) return true;
+  // §6.3: a tool that reaches an address the model chooses can carry data out in the URL.
+  return c.egress === true && (esc.includes('egress') || input.holdsPrivateData === true);
 }

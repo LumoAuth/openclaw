@@ -1,6 +1,7 @@
 /**
  * Per-session memory kept in the host process only (cleared on restart):
- * taint (SPEC §6.3) and "allow always" answers (§6.4).
+ * taint and private data (SPEC §6.3), and "allow always" answers (§6.4).
+ * A TaintTracker serves for both kinds of window.
  */
 
 const MAX_SESSIONS = 10_000;

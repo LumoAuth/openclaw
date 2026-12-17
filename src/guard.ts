@@ -120,6 +120,8 @@ const silentLogger: PluginLogger = { info() {}, warn() {}, error() {} };
 export class Guard {
   readonly home: GuardHome;
   readonly taint = new TaintTracker();
+  /** SPEC §6.3: sessions that ran a tool without publicResult, within the taint window. */
+  readonly privateData = new TaintTracker();
   readonly remembered = new RememberedApprovals();
   readonly snapshots: SnapshotStore;
   readonly receipts: ReceiptQueue;
@@ -400,6 +402,7 @@ export class Guard {
     // Taint from the requester (§6.3): the session's last message came from someone other than the owner.
     if (config.taint.enabled && ctx.requester?.senderIsOwner === false) this.taint.mark(session, config.taint.windowSeconds, nowMs);
     const tainted = config.taint.enabled && this.taint.isTainted(session, nowMs);
+    const holdsPrivateData = config.taint.enabled && this.privateData.isTainted(session, nowMs);
 
     // Classification and hard rules.
     const { env, rules, shell } = this.rulesFor(config, ctx.agentId);
@@ -456,6 +459,7 @@ export class Guard {
       state: { locked: false, setUp: true },
       snapshot,
       tainted,
+      holdsPrivateData,
       config,
       serverAllowed,
     });
@@ -464,7 +468,7 @@ export class Guard {
       // With approvals off, say why approval was needed (the grant hint only helps for "not granted").
       const underlying =
         decision.reason === 'approvals_off'
-          ? decide({ classification: c, hardRule: hard.rule, state: { locked: false, setUp: true }, snapshot, tainted, config: { ...config, approvals: 'host' }, serverAllowed }).reason
+          ? decide({ classification: c, hardRule: hard.rule, state: { locked: false, setUp: true }, snapshot, tainted, holdsPrivateData, config: { ...config, approvals: 'host' }, serverAllowed }).reason
           : undefined;
       return this.blocked(base, decidedTool, c.capability, decision, { hard, classified, config, underlying });
     }
@@ -594,8 +598,9 @@ export class Guard {
     session: string,
     config: GuardConfig,
   ): void {
-    if (classified.classification.ingestsUntrusted && config.taint.enabled) {
-      this.taint.mark(session, config.taint.windowSeconds, this.now());
+    if (config.taint.enabled) {
+      if (classified.classification.ingestsUntrusted) this.taint.mark(session, config.taint.windowSeconds, this.now());
+      if (!classified.classification.publicResult) this.privateData.mark(session, config.taint.windowSeconds, this.now());
     }
     this.pushRecent(toolName, capability, decision, reason);
     if (config.receipts) this.receipts.hold(callKey, { ...base, decision });

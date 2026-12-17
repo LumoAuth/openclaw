@@ -48,6 +48,7 @@ describe('vectors/classify.json (host openclaw)', () => {
         ingestsUntrusted: false,
         persistsInstructions: false,
         egress: false,
+        publicResult: false,
         paths: [],
         command: null,
         server: null,
@@ -96,6 +97,7 @@ describe('vectors/decide.json', () => {
         state: { locked: false, setUp: true, ...(c.state ?? {}) },
         snapshot,
         tainted: c.tainted === true,
+        holdsPrivateData: c.holdsPrivateData === true,
         config: { ...defaults, ...(c.config ?? {}) },
       });
       assert.equal(d.outcome, c.expected.outcome);

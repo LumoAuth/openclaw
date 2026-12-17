@@ -12,6 +12,8 @@ export interface Classification {
   ingestsUntrusted: boolean;
   persistsInstructions: boolean;
   egress: boolean;
+  /** SPEC §4.2: false for MCP and unknown tools, so they count as reading private data. */
+  publicResult: boolean;
   /** Absolute paths (lexical form) from pathArgs, patchArgs and derivedPaths. */
   paths: string[];
   /** First non-empty commandArgs value. */
@@ -239,6 +241,7 @@ function classifyDirect(catalog: HostCatalog, verbs: McpVerbs, env: GuardEnv, in
       ingestsUntrusted,
       persistsInstructions: entry?.persistsInstructions === true,
       egress: entry?.egress === true,
+      publicResult: entry?.publicResult === true,
       paths,
       command: commands[0] ?? null,
       server,

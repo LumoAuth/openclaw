@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Security:** after untrusted input, `web_fetch` now asks for approval when the session has also read private
+  data: files, memory, sessions, MCP tool results, or any other tool whose result is not public. A web address
+  can carry that data out. Browsing alone (search and fetch) still never asks. To ask after every untrusted
+  input instead, add `egress` to `taint.escalate`.
 <<<<<<< HEAD
 - **Security:** after the agent read untrusted content, an earlier "Allow always" for a capability that is not
   granted no longer lets a call through without asking. Taint now applies to capabilities that are not granted
