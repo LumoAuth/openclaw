@@ -306,6 +306,7 @@ export async function setupCommand(deps: CommandDeps, opts: SetupOptions): Promi
     offlineGraceSeconds: DEFAULTS.offlineGraceSeconds,
     receipts: DEFAULTS.receipts,
     rememberApprovals: DEFAULTS.rememberApprovals,
+    approvalDetails: DEFAULTS.approvalDetails,
     extraProtectedPaths: [],
     allowPaths: [],
     ...(result.agent_url && isHttpsUrl(result.agent_url) ? { agentUrl: result.agent_url } : {}),
@@ -465,6 +466,7 @@ export async function statusCommand(deps: CommandDeps, opts: StatusOptions): Pro
           offlineGraceSeconds: config.offlineGraceSeconds,
           receipts: config.receipts,
           rememberApprovals: config.rememberApprovals,
+          approvalDetails: config.approvalDetails,
           delegation: config.canActOnBehalfOfUsers,
         }
       : null,
@@ -503,7 +505,7 @@ export async function statusCommand(deps: CommandDeps, opts: StatusOptions): Pro
   row('Agent page', agentPortalUrl(config));
   row('Key', `fingerprint ${keyFingerprint(config.keyId)}`);
   row('Preset', config.preset);
-  row('Decisions', `${config.decisionMode}; not granted → ${config.onUngranted === 'ask' ? 'ask' : 'block'}; approvals ${config.approvals}`);
+  row('Decisions', `${config.decisionMode}; not granted → ${config.onUngranted === 'ask' ? 'ask' : 'block'}; approvals ${config.approvals}${config.approvalDetails === 'none' ? ' (LumoAuth requests without argument values)' : ''}`);
   row('Taint', config.taint.enabled ? `on, ${Math.round(config.taint.windowSeconds / 60)} min, escalates ${config.taint.escalate.join(', ')}` : 'off');
   row('Lock', lock ? s.red(`LOCKED since ${lock.at}${lock.reason ? `: ${lock.reason}` : ''} (openclaw lumoauth unlock)`) : 'off');
   for (const issue of loaded.issues) io.out(`  ${s.yellow('!')} config.json ${issue}`);

@@ -497,10 +497,15 @@ export class Guard {
 
     let channel = this.channelFor(config);
     if (channel === 'lumoauth') {
-      const push = await this.pushApproval(st, base, text, callKey, {
+      // §3.1 approvalDetails: "none" keeps argument values out of the LumoAuth request.
+      const withArgs = config.approvalDetails !== 'none';
+      const pushText = withArgs
+        ? text
+        : approvalText({ classification: c, args: {}, why: REASON_TEXT[decision.reason], hardRule: hardApproval });
+      const push = await this.pushApproval(st, base, pushText, callKey, {
         classification: c,
         why: REASON_TEXT[decision.reason],
-        args: approvalArgumentLines({ args: decidedArgs, commandArgs: classified.entry?.commandArgs }),
+        args: withArgs ? approvalArgumentLines({ args: decidedArgs, commandArgs: classified.entry?.commandArgs }) : [],
       });
       if (push.kind === 'approved') {
         this.allowRan(base, callKey, decidedTool, c.capability, 'approved', decision.reason, classified, session, config);

@@ -44,7 +44,7 @@ You keep the rules in LumoAuth, not in the conversation, so a prompt injection c
 - **Approvals where you are.** A call that needs your approval goes to the LumoAuth app on your phone, to Slack or Discord, or to OpenClaw's own approval prompt.
 - **Protected, whatever you grant.** The agent can never read the Guard's key, change OpenClaw's settings or open your credential stores.
 - **Extra care after untrusted input.** After the agent reads a web page or an e-mail, actions that send data out need your approval.
-- **A record of every decision.** Each decision becomes an entry in LumoAuth's audit log. Argument values stay on your machine.
+- **A record of every decision.** Each decision becomes an entry in LumoAuth's audit log. The entry holds a digest of the arguments, not their values.
 - **Fails closed.** Every tool call is blocked until setup finishes. Calls are also blocked when LumoAuth cannot confirm the agent's permissions for longer than 5 minutes.
 
 ## Quick start
@@ -159,7 +159,7 @@ You still approve the agent in LumoAuth: setup prints the link and waits for you
 | **Memory and skills** | While the session holds untrusted input, writing standing instructions needs approval. Creating or changing a skill always needs approval. File tools may read the skills in OpenClaw's state directory, but never change them. |
 | **Identity** | The agent signs in to LumoAuth with its own key pair (`private_key_jwt`) and sender-constrained tokens (DPoP). There is no shared secret. |
 | **Stop switch** | Suspend or delete the agent in LumoAuth, and every tool call stops within a minute. On the machine, `openclaw lumoauth lock` stops them at once. |
-| **Audit** | Every decision becomes an entry in LumoAuth's audit log. Argument values never leave the machine; only a SHA-256 digest is sent. |
+| **Audit** | Every decision becomes an entry in LumoAuth's audit log. The entry holds a SHA-256 digest of the arguments, never their values. An approval request through LumoAuth is different: it shows the arguments, with secrets hidden (see [What a request shows](#what-a-request-shows)). |
 | **OpenClaw's own settings** | `openclaw lumoauth doctor` checks the sandbox, who may message the agent, an exposed gateway, file permissions and plaintext secrets, and says what to change. |
 
 ## How a call is checked
@@ -233,7 +233,9 @@ You can answer **Allow once**, **Allow always** or **Deny**.
 ### What a request shows
 
 Every request shows the tool, the reason, the capability, the risk and up to five arguments.
-Values of arguments named like passwords, tokens, keys or cookies are hidden.
+Secret values are hidden: arguments named like passwords, tokens, keys or cookies, the same names inside nested values, and secrets inside a value, such as a `Bearer` token, a password in a URL or `API_KEY=…` in a command.
+
+An approval in OpenClaw stays on your machine. An approval request in the LumoAuth app, Slack or Discord goes through LumoAuth and carries the same text. To keep argument values out of those requests, set `approvalDetails` to `none`. They then show only the tool, the reason, the capability and the risk.
 
 ```text
 Allow send_email on gmail?
@@ -317,6 +319,7 @@ The directory is readable only by your user (mode `0700`, files `0600`), and the
 | `offlineGraceSeconds` | `300` | How long the last capabilities stay valid while LumoAuth cannot be reached (0 to 3600). |
 | `receipts` | `true` | Send an audit receipt for each decision. |
 | `rememberApprovals` | `true` | Offer and honour **Allow always** for capabilities that are not granted, for the session. |
+| `approvalDetails` | `"arguments"` | What an approval request through LumoAuth shows. `"none"` leaves out the argument values. Approvals in OpenClaw always show them. |
 | `extraProtectedPaths` | `[]` | More paths that the agent may never read or write. |
 | `allowPaths` | `[]` | Parts of OpenClaw's state directory that the agent may use. This never opens the Guard's files, OpenClaw's configuration or credential stores. |
 

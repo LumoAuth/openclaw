@@ -53,6 +53,7 @@ export function setUpGuard(
     offlineGraceSeconds: 300,
     receipts: true,
     rememberApprovals: true,
+    approvalDetails: 'arguments',
     extraProtectedPaths: [],
     allowPaths: [],
     ...opts.config,

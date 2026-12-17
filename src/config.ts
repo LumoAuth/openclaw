@@ -21,6 +21,8 @@ export interface GuardConfig extends DecisionConfig {
   offlineGraceSeconds: number;
   receipts: boolean;
   rememberApprovals: boolean;
+  /** SPEC §3.1: what a LumoAuth approval request carries. */
+  approvalDetails: 'arguments' | 'none';
   extraProtectedPaths: string[];
   allowPaths: string[];
   /** Not in SPEC §3.1 (unknown keys are ignored by other readers): the agent's page in LumoAuth. */
@@ -40,6 +42,7 @@ export const DEFAULTS = {
   offlineGraceSeconds: 300,
   receipts: true,
   rememberApprovals: true,
+  approvalDetails: 'arguments' as const,
 };
 
 export interface LoadedConfig {
@@ -139,6 +142,7 @@ export function parseConfig(raw: unknown): LoadedConfig {
     offlineGraceSeconds: pick('offlineGraceSeconds', intIn(0, 3600), DEFAULTS.offlineGraceSeconds),
     receipts: pick('receipts', bool, DEFAULTS.receipts),
     rememberApprovals: pick('rememberApprovals', bool, DEFAULTS.rememberApprovals),
+    approvalDetails: pick('approvalDetails', oneOf(['arguments', 'none']), DEFAULTS.approvalDetails),
     extraProtectedPaths: pick('extraProtectedPaths', pathList, [] as string[]),
     allowPaths: pick('allowPaths', pathList, [] as string[]),
   };

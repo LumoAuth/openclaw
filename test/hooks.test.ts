@@ -510,6 +510,34 @@ describe('LumoAuth push approvals', () => {
     await flushReceipts(api);
   });
 
+  test('secrets nested in arguments or inside a command never reach LumoAuth', async () => {
+    mock.approvalStatuses = ['approved'];
+    const { before } = load({ capabilities: [], config: delegated });
+    const command = 'curl -H "Authorization: Bearer abc.def" -u ada:pw1 https://x.example/?token=t0k';
+    await before({ toolName: 'exec', params: { command, env: { DB: { password: 'pw2' } } }, toolCallId: 's1' }, {});
+    const req = mock.approvalsCreated.at(-1);
+    const sent = JSON.stringify(req);
+    for (const secret of ['abc.def', 'pw1', 't0k', 'pw2']) assert.ok(!sent.includes(secret), secret);
+    assert.deepEqual(req.meta.args, [
+      'command: curl -H "Authorization: Bearer [hidden]" -u ada:[hidden] https://x.example/?token=[hidden]',
+      'env: {"DB":{"password":"[hidden]"}}',
+    ]);
+  });
+
+  test('approvalDetails none: the LumoAuth request carries no argument values; the host prompt still does', async () => {
+    mock.approvalStatuses = ['approved'];
+    const { before } = load({ capabilities: [], config: { ...delegated, approvalDetails: 'none' } });
+    assert.equal(await before({ toolName: 'message', params: { to: 'alex@example.com', text: 'private body' }, toolCallId: 'n1' }, {}), undefined);
+    const req = mock.approvalsCreated.at(-1);
+    assert.deepEqual(req.meta.args, []);
+    assert.equal(req.reason, 'Why: Not granted to this agent\nCapability: messages:send\nRisk: external');
+    assert.ok(!JSON.stringify(req).includes('alex@example.com') && !JSON.stringify(req).includes('private body'));
+    assert.match(req.meta.arguments_sha256, /^[0-9a-f]{64}$/);
+    const host = load({ capabilities: [], config: { approvals: 'host', approvalDetails: 'none' } });
+    const r = await host.before({ toolName: 'message', params: { to: 'alex@example.com', text: 'private body' } }, {});
+    assert.match(r.requireApproval.description, /to: alex@example\.com/, 'host approvals stay on the machine');
+  });
+
   test('the request carries expires_in (hook timeout − 10 s) and the structured meta of §7.5', async () => {
     const { before } = load({ capabilities: [], config: delegated });
     await before({ toolName: 'github__delete_repository', params: { name: 'x', token: 'ghp_secret' }, toolCallId: 'm1' }, {});
