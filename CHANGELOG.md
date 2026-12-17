@@ -17,15 +17,13 @@
   data: files, memory, sessions, MCP tool results, or any other tool whose result is not public. A web address
   can carry that data out. Browsing alone (search and fetch) still never asks. To ask after every untrusted
   input instead, add `egress` to `taint.escalate`.
-<<<<<<< HEAD
 - **Security:** after the agent read untrusted content, an earlier "Allow always" for a capability that is not
   granted no longer lets a call through without asking. Taint now applies to capabilities that are not granted
   too, so such a call asks every time, with the reason "After the agent read untrusted content". This follows
   the LumoAuth Guard contract: taint approvals are never remembered.
-=======
+
 ## 0.1.2 — 2026-12-16
 
->>>>>>> ed63641738f22d1e7686bcfb5607e9656167c6b8
 - **Fixed:** `doctor` (and `openclaw security audit`) no longer counts a value that `openclaw.json` takes from a
   variable (`${OPENAI_API_KEY}`) or a SecretRef as a plaintext secret. Only secrets that are written in
   `openclaw.json`, or in a file that it includes, count.
