@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-16
+
 - **Fixed:** `doctor` (and `openclaw security audit`) no longer counts a value that `openclaw.json` takes from a
   variable (`${OPENAI_API_KEY}`) or a SecretRef as a plaintext secret. Only secrets that are written in
   `openclaw.json`, or in a file that it includes, count.
