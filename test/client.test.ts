@@ -20,6 +20,8 @@ beforeEach(() => {
   mock.requireNonce = false;
   mock.errors.length = 0;
   mock.toolCallReplies = [];
+  mock.redeemReply = undefined;
+  mock.redeemRoute = true;
 });
 
 function newAgent(capabilities = ['files:read'], status = 'active') {
@@ -102,6 +104,66 @@ describe('AgentClient: token and resource requests', () => {
     assert.equal(r.allowed, true);
     assert.equal(r.auditId, '0123456789abcdef');
     assert.equal(mock.asks.at(-1).audit, 'always');
+  });
+});
+
+describe('AgentClient: redeeming an approval (SPEC §11.7)', () => {
+  const digest = 'ab'.repeat(32);
+  const approval = (callSha256 = digest) => ({
+    task_id: 'openclaw-t1',
+    reason: 'Why: Not granted to this agent',
+    impact: 'high',
+    expires_in: 120,
+    meta: { kind: 'tool_call' as const, host: 'openclaw', tool: 'exec', capability: 'shell:exec', risk: 'execute', why: 'Not granted to this agent', title: 'Allow exec?', args: [], arguments_sha256: digest },
+    authorization_details: { type: 'shell', actions: ['exec'], call_sha256: callSha256 },
+  });
+
+  test('redeemed once for the approved call; a second use, another call and an unknown token are refused with the code', async () => {
+    mock.approvalStatuses = ['approved'];
+    mock.redeemReply = undefined;
+    mock.redeemRoute = true;
+    const { client } = newAgent();
+    const created = await client.createApproval(approval());
+    assert.equal(mock.approvalsCreated.at(-1).authorization_details.call_sha256, digest);
+    const token = created.approvalToken!;
+    assert.deepEqual(await client.redeemApproval(token, digest), { redeemed: false, kind: 'refused', status: 409, code: 'not_approved' });
+    assert.equal(await client.approvalStatus(token), 'approved');
+    assert.deepEqual(await client.redeemApproval(token, 'cd'.repeat(32)), { redeemed: false, kind: 'refused', status: 409, code: 'call_mismatch' });
+    assert.deepEqual(await client.redeemApproval(token, digest), { redeemed: true });
+    assert.deepEqual(await client.redeemApproval(token, digest), { redeemed: false, kind: 'refused', status: 409, code: 'grant_used' });
+    assert.deepEqual(await client.redeemApproval('apt_unknown', digest), { redeemed: false, kind: 'refused', status: 404, code: 'not_found' });
+    const last = mock.redeemRequests.at(-1)!;
+    assert.deepEqual([last.token, last.raw, last.dpop], ['apt_unknown', JSON.stringify({ call_sha256: digest }), true]);
+    assert.equal(mock.errors.length, 0, mock.errors.join('; '));
+  });
+
+  test('a DPoP nonce that LumoAuth asks for is answered; the redemption is then used once', async () => {
+    mock.approvalStatuses = ['approved'];
+    const { client } = newAgent();
+    const token = (await client.createApproval(approval())).approvalToken!;
+    await client.approvalStatus(token);
+    mock.requireNonce = true;
+    const before = mock.redeemRequests.length;
+    assert.deepEqual(await client.redeemApproval(token, digest), { redeemed: true });
+    assert.equal(mock.redeemRequests.length, before + 1, 'the request that LumoAuth refused for the nonce did not reach the route');
+  });
+
+  test('answers that are not a redemption: a missing route, an answer without JSON, a dropped connection', async () => {
+    const { client } = newAgent();
+    mock.redeemRoute = false;
+    assert.deepEqual(await client.redeemApproval('apt_x', digest), { redeemed: false, kind: 'unsupported', status: 404 });
+    mock.redeemRoute = true;
+    mock.redeemReply = { status: 405, raw: 'Method Not Allowed' };
+    assert.deepEqual(await client.redeemApproval('apt_x', digest), { redeemed: false, kind: 'unsupported', status: 405 });
+    mock.redeemReply = { status: 502, raw: '<html>Bad Gateway</html>' };
+    assert.deepEqual(await client.redeemApproval('apt_x', digest), { redeemed: false, kind: 'invalid_answer', status: 502 });
+    mock.redeemReply = { status: 200, body: { redeemed: 'true' } };
+    assert.deepEqual(await client.redeemApproval('apt_x', digest), { redeemed: false, kind: 'invalid_answer', status: 200 });
+    mock.redeemReply = { status: 200, raw: 'true' };
+    assert.deepEqual(await client.redeemApproval('apt_x', digest), { redeemed: false, kind: 'invalid_answer', status: 200 });
+    mock.redeemReply = { status: 0, drop: true };
+    await assert.rejects(client.redeemApproval('apt_x', digest), (e: unknown) => e instanceof LumoAuthError && e.kind === 'network');
+    mock.redeemReply = undefined;
   });
 });
 
@@ -235,6 +297,53 @@ describe('ReceiptQueue', () => {
     assert.equal(existsSync(spoolPath), false);
     await b.flush(true);
     assert.deepEqual(sent.map((r) => r.tool), ['t1', 'held']);
+  });
+
+  test('receipts off: nothing is sent or written to the spool; an older spool file is deleted', async () => {
+    const { mkdtempSync, writeFileSync, existsSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const dir = mkdtempSync(join(tmpdir(), 'spool-'));
+    const spoolPath = join(dir, 'receipts-queue.jsonl');
+    writeFileSync(spoolPath, `${JSON.stringify({ tool: 'old', decision: 'allowed' })}\n`, { mode: 0o600 });
+    let off = true;
+    const sent: any[] = [];
+    const q = new ReceiptQueue({ spoolPath, flushAt: 2, disabled: () => off, send: async (c) => void sent.push(...c) });
+    assert.equal(q.claimSpool(), 0);
+    assert.equal(existsSync(spoolPath), false, 'the older spool file is deleted');
+    q.enqueue(receipt(1));
+    q.hold('k', { tool: 'held', decision: 'approved' });
+    q.enqueue(receipt(2));
+    await q.flush(true);
+    assert.equal(sent.length, 0);
+    assert.deepEqual({ queued: q.snapshot().queued, pending: q.snapshot().pending, sent: q.snapshot().sent, dropped: q.snapshot().dropped }, { queued: 0, pending: 0, sent: 0, dropped: 0 });
+    q.enqueue(receipt(3));
+    q.hold('k2', { tool: 'held', decision: 'approved' });
+    assert.equal(q.spoolNow(), 0);
+    assert.equal(existsSync(spoolPath), false, 'no spool file at exit');
+    assert.equal(q.size, 0);
+    // Turned on again: only what is recorded from now on is sent.
+    off = false;
+    q.enqueue(receipt(4));
+    await q.flush(true);
+    assert.deepEqual(sent.map((r) => r.tool), ['t4']);
+  });
+
+  test('receipts turned off during a flush: the batches that are left are not sent', async () => {
+    let off = false;
+    const batches: number[] = [];
+    const q = new ReceiptQueue({
+      flushAt: 10_000,
+      disabled: () => off,
+      send: async (c) => {
+        batches.push(c.length);
+        off = true;
+      },
+    });
+    for (let i = 0; i < 120; i++) q.enqueue(receipt(i));
+    await q.flush(true);
+    assert.deepEqual(batches, [50]);
+    assert.equal(q.size, 0);
   });
 
   test('receipts are validated like the server (mock): the Guard sends no unknown fields', async () => {

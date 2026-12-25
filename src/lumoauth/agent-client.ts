@@ -41,20 +41,31 @@ export interface AskResult {
 }
 
 export interface ApprovalCreateResult {
-  /** created (201): the request reached at least one channel. */
+  /**
+   * created (201): LumoAuth took the request. The three other kinds are
+   * answers to a request that names a user, which this plugin no longer sends.
+   */
   kind: 'created' | 'email_fallback_sent' | 'no_enrolled_device' | 'delegation_not_permitted';
   approvalToken?: string;
   expiresAt?: string;
-  /** Where the request went (push, slack, discord); undefined from servers that do not say. */
+  /**
+   * Where the request went: `inbox` (the owner's approvals inbox, always),
+   * `push`, `slack`, `discord`. Undefined from servers that do not say.
+   */
   delivery?: string[] | undefined;
+  /** The page where the owner answers after signing in. It carries no credential. */
+  approvalUrl?: string | undefined;
 }
 
-/** SPEC §7.5 request body. */
+/**
+ * SPEC §7.5 request body. It has no `on_behalf_of`: a request that names
+ * nobody asks the agent's own owner, on every plan and without the
+ * delegation switch.
+ */
 export interface ApprovalRequest {
   task_id: string;
   reason: string;
   impact: string;
-  on_behalf_of: string;
   expires_in: number;
   meta: {
     kind: 'tool_call';
@@ -68,7 +79,26 @@ export interface ApprovalRequest {
     args: string[];
     arguments_sha256: string;
   };
+  /** SPEC §11.7: the action as facts, with the digest of the exact call. The approval is redeemable for that call only. */
+  authorization_details: {
+    type: string;
+    actions: string[];
+    call_sha256: string;
+  };
 }
+
+/**
+ * The answer to a redemption (`POST /agents/me/approvals/{token}/redeem`).
+ * Only `redeemed: true` lets a call run.
+ */
+export type RedeemResult =
+  | { redeemed: true }
+  /** LumoAuth refused: a JSON answer with `"redeemed": false`. `code` is the server's error code. */
+  | { redeemed: false; kind: 'refused'; status: number; code: string }
+  /** The server does not have the redeem route: a 404 or 405 without the `redeemed` member. */
+  | { redeemed: false; kind: 'unsupported'; status: number }
+  /** Any other answer, for example a 200 without `"redeemed": true` or a 500 without JSON. */
+  | { redeemed: false; kind: 'invalid_answer'; status: number };
 
 const TOKEN_REFRESH_MARGIN_MS = 60_000;
 
@@ -243,7 +273,7 @@ export class AgentClient {
       const delivery = Array.isArray(res.body.delivery)
         ? res.body.delivery.filter((d: unknown): d is string => typeof d === 'string' && /^[a-z_]{1,20}$/.test(d)).slice(0, 10)
         : undefined;
-      return { kind: 'created', approvalToken: res.body.approval_token, expiresAt: res.body.expires_at, delivery };
+      return { kind: 'created', approvalToken: res.body.approval_token, expiresAt: res.body.expires_at, delivery, approvalUrl: webAddress(res.body.approval_url) };
     }
     if (res.status === 202) return { kind: 'email_fallback_sent' };
     if (res.status === 428) return { kind: 'no_enrolled_device' };
@@ -258,10 +288,45 @@ export class AgentClient {
     throw errorFor(res, 'the approval status');
   }
 
+  /**
+   * POST /agents/me/approvals/{token}/redeem with `{"call_sha256"}` (SPEC §11.7):
+   * use an approval for one exact call, once. The request uses the
+   * credentials of the status poll. It is sent again only when LumoAuth asked
+   * for a DPoP nonce or for a new token, never after a transport failure.
+   * The caller lets the call run only for `redeemed: true`, which is HTTP 200
+   * with a JSON body whose `redeemed` is the boolean `true`. A transport
+   * failure throws.
+   */
+  async redeemApproval(approvalToken: string, callSha256: string): Promise<RedeemResult> {
+    const res = await this.request('POST', `agents/me/approvals/${encodeURIComponent(approvalToken)}/redeem`, { call_sha256: callSha256 }, 5_000);
+    const body: unknown = res.body;
+    const redeemed = body !== null && typeof body === 'object' && !Array.isArray(body) ? (body as { redeemed?: unknown }).redeemed : undefined;
+    if (res.status === 200 && redeemed === true) return { redeemed: true };
+    if (redeemed === false) {
+      const error = (body as { error?: unknown }).error;
+      const code = typeof error === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(error) ? error : `http_${res.status}`;
+      return { redeemed: false, kind: 'refused', status: res.status, code };
+    }
+    if (res.status === 404 || res.status === 405) return { redeemed: false, kind: 'unsupported', status: res.status };
+    return { redeemed: false, kind: 'invalid_answer', status: res.status };
+  }
+
   /** POST /agents/me/usage (SPEC §7.6). */
   async reportUsage(tokens: number): Promise<void> {
     const res = await this.request('POST', 'agents/me/usage', { tokens });
     if (res.status !== 200) throw errorFor(res, '/agents/me/usage');
+  }
+}
+
+/** An http(s) address without credentials, spaces or control characters, at most 500 characters; else undefined. */
+function webAddress(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 500 || /[\s\u0000-\u001f\u007f]/.test(value)) return undefined;
+  try {
+    const url = new URL(value);
+    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) return undefined;
+    return value;
+  } catch {
+    return undefined;
   }
 }
 

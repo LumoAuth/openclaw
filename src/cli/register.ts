@@ -11,6 +11,7 @@ import {
   unlockCommand,
   type CommandDeps,
   type HostConfigWriter,
+  type SetupOptions,
 } from './commands.ts';
 import { processIo, type CliIo } from './io.ts';
 
@@ -39,6 +40,26 @@ async function run(io: CliIo, fn: () => Promise<unknown> | unknown): Promise<voi
   }
 }
 
+/**
+ * Commander's parsed options for `setup`. `--receipts` and `--report-usage`
+ * (or their `--no-` forms) give a boolean; without either, the value stays
+ * undefined: setup asks, and with `--yes` the answer is no (SPEC §8.1).
+ */
+export function setupOptionsFrom(opts: Record<string, unknown>): SetupOptions {
+  return {
+    url: opts.url as string | undefined,
+    region: opts.region as string | undefined,
+    org: opts.org as string | undefined,
+    preset: opts.preset as string | undefined,
+    approvals: opts.approvals as string | undefined,
+    receipts: typeof opts.receipts === 'boolean' ? opts.receipts : undefined,
+    reportUsage: typeof opts.reportUsage === 'boolean' ? opts.reportUsage : undefined,
+    name: opts.name as string | undefined,
+    yes: opts.yes === true,
+    force: opts.force === true,
+  };
+}
+
 /** `openclaw lumoauth setup|status|doctor|lock|unlock|reset` (SPEC §2, §8, §9). */
 export function registerLumoauthCli(ctx: CliContext, bindings: CliBindings): void {
   const program: CommanderLike = ctx.program;
@@ -63,23 +84,16 @@ export function registerLumoauthCli(ctx: CliContext, bindings: CliBindings): voi
     .option('--org <org>', 'organization id (when the URL does not contain /orgs/<org>)')
     .option('--preset <preset>', 'observer, assistant (default) or builder')
     .option('--approvals <mode>', 'auto (default), lumoauth, host or off')
+    .option('--receipts', 'send LumoAuth a receipt for each decision, for its audit log (default: no)')
+    .option('--no-receipts', 'send no receipts')
+    .option('--report-usage', 'send LumoAuth the number of model tokens that the agent uses, for its token budgets (default: no)')
+    .option('--no-report-usage', 'send no token counts')
     .option('--name <name>', 'agent name shown in LumoAuth (default: OpenClaw on <hostname>)')
-    .option('--yes', 'do not ask questions; use the flags and defaults')
+    .option('--yes', 'do not ask questions; use the flags and defaults (no receipts and no token counts without their flags)')
     .option('--force', 'enroll a new agent even when one is set up')
     .action(async (opts: Record<string, unknown>) => {
       const d = deps();
-      await run(d.io, () =>
-        setupCommand(d, {
-          url: opts.url as string | undefined,
-          region: opts.region as string | undefined,
-          org: opts.org as string | undefined,
-          preset: opts.preset as string | undefined,
-          approvals: opts.approvals as string | undefined,
-          name: opts.name as string | undefined,
-          yes: opts.yes === true,
-          force: opts.force === true,
-        }),
-      );
+      await run(d.io, () => setupCommand(d, setupOptionsFrom(opts)));
     });
 
   root

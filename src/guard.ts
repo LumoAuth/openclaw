@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { approvalArgumentLines, approvalText, cut } from './core/approval-text.ts';
+import { ActionNameTooLong, bindCall, callAuthorizationDetails, isSameCall, NoCanonicalForm, type BoundCall, type CallAuthorizationDetails } from './core/call-digest.ts';
 import { argumentsSha256 } from './core/canonical-json.ts';
 import { loadContract, type Contract } from './core/catalog.ts';
 import { classify, type ClassifyResult } from './core/classify.ts';
@@ -79,25 +80,104 @@ interface LoadedState {
 }
 
 type PushOutcome =
+  /** Approved, and LumoAuth released the approval for this exact call (redeemed). */
   | { kind: 'approved' }
   | { kind: 'refused' }
   | { kind: 'expired'; where: string }
-  | { kind: 'unavailable'; code: string; text: string };
+  /** No person could be asked through LumoAuth. `auto` asks in OpenClaw instead. */
+  | { kind: 'unavailable'; code: string; text: string }
+  /** The call cannot be bound to a LumoAuth approval, or the approval was not released for it. It does not run. */
+  | { kind: 'stopped'; code: BindingReason; detail?: string; text: string };
+
+/** Reason codes of a call that a LumoAuth approval cannot release (SPEC §11.7; `tool_name` as in §11.3). */
+export type BindingReason = 'unbindable' | 'tool_name' | 'call_changed';
+
+/** Reason texts (contract/vectors/sdk-guard.json `reasons`). */
+export const BINDING_REASON_TEXT: Record<BindingReason, string> = {
+  unbindable: 'The arguments have no canonical form, so the call cannot be approved',
+  tool_name: 'LumoAuth cannot authorize a tool with this name',
+  call_changed: 'The call is not the call that was approved',
+};
+
+/** What a refusal of the redemption means, by the server's error code. */
+const REDEEM_REFUSAL_TEXT: Record<string, string> = {
+  not_found: 'LumoAuth does not have this approval request',
+  not_approved: 'the request is not approved',
+  call_mismatch: 'the approval is for a different call',
+  amount_mismatch: 'the approval is for a different amount',
+  grant_used: 'the approval was used before',
+  grant_not_active: 'the approval was not used within 10 minutes of the answer',
+  limit_exceeded: 'a limit rule in LumoAuth stopped the call',
+  rate_limited: 'the agent sent too many requests',
+  temporarily_unavailable: 'LumoAuth could not record the use of the approval',
+  invalid_request: 'LumoAuth did not accept the request',
+  call_required: 'LumoAuth did not accept the request',
+  amount_required: 'LumoAuth did not accept the request',
+};
+
+/** The redeem route is missing: a LumoAuth approval cannot be bound to one call (shown once in the log, and by status and doctor). */
+export const REDEEM_UNSUPPORTED_CODE = 'redeem_unsupported';
+export const REDEEM_UNSUPPORTED_TEXT = 'this LumoAuth deployment cannot bind an approval to one call';
+export const REDEEM_UNSUPPORTED_NOTICE =
+  'This LumoAuth deployment cannot bind an approval to one call, so the Guard blocks every call that needs a LumoAuth approval. ' +
+  'Approvals in OpenClaw still work: set "approvals" to "host" in the Guard config.json. With "auto", the Guard asks in OpenClaw until OpenClaw restarts.';
+
+/** The call as the host holds it at this moment. */
+interface CallBinding {
+  bound: BoundCall | undefined;
+  /** Why the call has no private copy and no digest. */
+  unbindable: string;
+  /** Is the host's call still the bound call? */
+  unchanged: () => boolean;
+}
 
 /** Where a LumoAuth approval can be answered, from the server's `delivery` list (§7.5). */
 export function approvalWhere(delivery: string[] | undefined): string {
-  const names: Record<string, string> = { push: 'on your phone', slack: 'in Slack', discord: 'in Discord' };
-  const parts = (delivery ?? []).map((d) => names[d] ?? `in ${d}`).filter((v, i, a) => a.indexOf(v) === i);
+  const names: Record<string, string> = { push: 'on your phone', slack: 'in Slack', discord: 'in Discord', inbox: 'in the LumoAuth approvals inbox' };
+  const parts = (delivery ?? []).map((d) => (Object.hasOwn(names, d) ? names[d]! : `in ${d}`)).filter((v, i, a) => a.indexOf(v) === i);
   if (parts.length === 0) return 'in the LumoAuth app';
   if (parts.length === 1) return parts[0]!;
   return `${parts.slice(0, -1).join(', ')} or ${parts.at(-1)}`;
 }
+
+/**
+ * A request that LumoAuth took but that notified nobody: it waits only in
+ * the owner's approvals inbox on the web (no app, no approval channel).
+ * A server that sends no `delivery` list does not say, so this is false.
+ */
+export function reachedOnlyInbox(delivery: string[] | undefined): boolean {
+  return delivery !== undefined && delivery.every((d) => d === 'inbox');
+}
+
+/** With `approvals: auto`, how long the Guard asks in OpenClaw after a request reached only the inbox. */
+export const INBOX_ONLY_PAUSE_MS = 3_600_000;
+export const INBOX_ONLY_CODE = 'inbox_only';
+export const INBOX_ONLY_TEXT = 'LumoAuth reached no app and no approval channel of the owner';
+
+/** One sentence for the operator for each refusal of the create call (by the server's error code). */
+export const CREATE_REFUSAL_TEXT: Record<string, string> = {
+  on_behalf_of_required: "this agent has no owner in LumoAuth. Set an owner on the agent's page in LumoAuth.",
+  owner_unavailable: "the account of the agent's owner cannot answer in LumoAuth. It is deactivated, blocked or deleted. Set another owner on the agent's page.",
+  plan_limit_reached:
+    "your organization used this month's approval requests of its plan. Approvals in OpenClaw still work. The count starts again next month, and a paid plan has no monthly limit.",
+  too_many_pending_approvals: 'too many approval requests of this agent still wait for an answer. Answer or wait for them, then try again.',
+  limit_exceeded: 'a limit rule of your organization refuses this action.',
+};
 
 export interface PendingApproval {
   since: string;
   tool: string;
   capability: string;
   where: string;
+  /** The page where the owner answers after signing in (no credential in it). */
+  url?: string;
+}
+
+/** The last time that LumoAuth could not ask the owner (shown by status and doctor). */
+export interface ApprovalProblem {
+  at: string;
+  code: string;
+  text: string;
 }
 
 type ReceiptBase = Omit<ToolCallReceipt, 'decision'>;
@@ -153,6 +233,15 @@ export class Guard {
   private callCounter = 0;
   /** Set when server mode had to fall back to the snapshot (shown by status). */
   serverModeIssue: string | null = null;
+  /** Set when LumoAuth has no redeem route, so that its approvals cannot be bound to a call (shown by status and doctor). */
+  approvalBindingIssue: string | null = null;
+  /** No LumoAuth approval is asked while this is set: for the life of the process, or until the agent changes. */
+  private redeemUnsupported = false;
+  private saidRedeemUnsupported = false;
+  /** `approvals: auto`: until this time no LumoAuth request is created, because the last one reached only the inbox. */
+  private inboxOnlyUntil = 0;
+  /** The last time that LumoAuth could not ask the owner; null after a request that a person could answer. */
+  lastApprovalProblem: ApprovalProblem | null = null;
   lastStatusWrite = 0;
 
   constructor(opts: GuardOptions) {
@@ -171,6 +260,11 @@ export class Guard {
       log: this.logger,
       now: this.now,
       spoolPath: join(this.home.dir, 'receipts-queue.jsonl'),
+      // SPEC §3.1: with receipts off nothing is sent, also not what was queued or spooled while they were on.
+      disabled: () => {
+        const st = this.loadState();
+        return st !== null && !st.config.receipts;
+      },
     });
   }
 
@@ -305,6 +399,11 @@ export class Guard {
     if (!sameAgent) {
       this.snapshots.clear();
       this.askCache.clear();
+      // Another agent or another LumoAuth: what was learned about the redeem route no longer holds.
+      this.redeemUnsupported = false;
+      this.approvalBindingIssue = null;
+      this.inboxOnlyUntil = 0;
+      this.lastApprovalProblem = null;
     }
     this.state = { config: c, issues: loaded.issues, client, signature };
     this.stateError = undefined;
@@ -378,8 +477,19 @@ export class Guard {
   private async evaluate(event: BeforeToolCallEvent, ctx: ToolHookContext): Promise<BeforeToolCallResult | undefined> {
     if (!this.started) this.start();
     const nowMs = this.now();
-    const toolName = typeof event?.toolName === 'string' && event.toolName ? event.toolName : String(ctx.toolName ?? 'unknown');
-    const params = event?.params && typeof event.params === 'object' && !Array.isArray(event.params) ? event.params : {};
+    const toolName = hostToolName(event, ctx);
+    // SPEC §11.7: the call is copied here. The copy is what the Guard judges,
+    // what a person is asked about through LumoAuth, and what then runs.
+    const binding: CallBinding = { bound: undefined, unbindable: '', unchanged: () => false };
+    try {
+      const bound = bindCall(toolName, event?.params);
+      binding.bound = bound;
+      binding.unchanged = () => isSameCall(bound, hostToolName(event, ctx), event?.params);
+    } catch (err) {
+      binding.unbindable = err instanceof NoCanonicalForm ? err.message : 'the arguments cannot be read';
+    }
+    const params =
+      binding.bound?.arguments ?? (event?.params && typeof event.params === 'object' && !Array.isArray(event.params) ? event.params : {});
     const session = sessionKey(ctx, event);
     const callKey = this.callKey(event, ctx, toolName);
     const base: ReceiptBase = {
@@ -502,14 +612,35 @@ export class Guard {
       const pushText = withArgs
         ? text
         : approvalText({ classification: c, args: {}, why: REASON_TEXT[decision.reason], hardRule: hardApproval });
-      const push = await this.pushApproval(st, base, pushText, callKey, {
-        classification: c,
-        why: REASON_TEXT[decision.reason],
-        args: withArgs ? approvalArgumentLines({ args: decidedArgs, commandArgs: classified.entry?.commandArgs }) : [],
-      });
+      const push = await this.pushApproval(
+        st,
+        base,
+        pushText,
+        callKey,
+        {
+          classification: c,
+          why: REASON_TEXT[decision.reason],
+          args: withArgs ? approvalArgumentLines({ args: decidedArgs, commandArgs: classified.entry?.commandArgs }) : [],
+        },
+        binding,
+      );
       if (push.kind === 'approved') {
+        // LumoAuth released the approval for this exact call. The host runs the private copy.
         this.allowRan(base, callKey, decidedTool, c.capability, 'approved', decision.reason, classified, session, config);
-        return undefined;
+        return { params: binding.bound!.arguments };
+      }
+      if (push.kind === 'stopped') {
+        // SPEC §11.7: no other approval channel is tried for this call.
+        const reason = push.detail ? `${push.code}:${push.detail}` : push.code;
+        this.record({ ...base, decision: 'blocked', outcome: 'not_run', error_code: push.code }, decidedTool, c.capability, reason);
+        this.logger.info(`LumoAuth Guard: blocked ${cut(decidedTool, 80)} (${c.capability}): ${reason}`);
+        return {
+          block: true,
+          blockReason:
+            push.code === 'call_changed'
+              ? `LumoAuth Guard blocked this call. ${push.text}.`
+              : this.blockText(`${REASON_TEXT[decision.reason]}, and LumoAuth cannot be asked about this call: ${push.text}.`, decision.reason, c.capability, config),
+        };
       }
       if (push.kind === 'refused' || push.kind === 'expired') {
         const d: ToolCallReceipt['decision'] = push.kind === 'refused' ? 'refused' : 'expired';
@@ -527,14 +658,16 @@ export class Guard {
         };
       }
       // Unavailable: `auto` falls back to the host's approval UI for this call.
+      const sentence = /[.!?]$/.test(push.text) ? push.text : `${push.text}.`;
       if (config.approvals === 'auto') {
-        this.logger.info(`LumoAuth Guard: LumoAuth approval unavailable (${push.code}); asking in OpenClaw instead.`);
+        this.logger.info(`LumoAuth Guard: LumoAuth approval unavailable (${push.code}): ${sentence} Asking in OpenClaw instead.`);
         channel = 'host';
       } else {
         this.record({ ...base, decision: 'denied', outcome: 'not_run', error_code: `approval_${push.code}`.slice(0, 64) }, decidedTool, c.capability, decision.reason);
+        this.logger.info(`LumoAuth Guard: blocked ${cut(decidedTool, 80)} (${c.capability}): LumoAuth cannot ask the owner (${push.code}): ${sentence}`);
         return {
           block: true,
-          blockReason: this.blockText(`${REASON_TEXT[decision.reason]}, and LumoAuth cannot ask the owner: ${push.text}.`, decision.reason, c.capability, config),
+          blockReason: this.blockText(`${REASON_TEXT[decision.reason]}, and LumoAuth cannot ask the owner: ${sentence}`, decision.reason, c.capability, config),
         };
       }
     }
@@ -569,10 +702,13 @@ export class Guard {
     };
   }
 
+  /**
+   * `auto` asks through LumoAuth first, and in OpenClaw when LumoAuth is not
+   * available for the call. The request names nobody (it asks the agent's
+   * owner), so the choice reads neither the delegation switch nor the owner's id.
+   */
   private channelFor(config: GuardConfig): 'lumoauth' | 'host' {
-    if (config.approvals === 'lumoauth') return 'lumoauth';
-    if (config.approvals === 'host') return 'host';
-    return config.canActOnBehalfOfUsers && config.ownerUserId ? 'lumoauth' : 'host';
+    return config.approvals === 'host' ? 'host' : 'lumoauth';
   }
 
   private callKey(event: BeforeToolCallEvent, ctx: ToolHookContext, toolName: string): string {
@@ -591,7 +727,11 @@ export class Guard {
     return key;
   }
 
-  /** The call will run: hold its receipt for after_tool_call, and taint the session after untrusted input. */
+  /**
+   * The call will run: taint the session after untrusted input, and hold its
+   * receipt for after_tool_call when receipts are on. Taint, private-data
+   * marking and pre-decisions never depend on the receipt.
+   */
   private allowRan(
     base: ReceiptBase,
     callKey: string,
@@ -608,7 +748,7 @@ export class Guard {
       if (!classified.classification.publicResult) this.privateData.mark(session, config.taint.windowSeconds, this.now());
     }
     this.pushRecent(toolName, capability, decision, reason);
-    if (config.receipts) this.receipts.hold(callKey, { ...base, decision });
+    if (config.receipts === true) this.receipts.hold(callKey, { ...base, decision });
     if (classified.classification.dispatchedBy && base.arguments_sha256) {
       this.putPreDecision(session, classified.classification.tool, base.arguments_sha256, callKey);
     }
@@ -641,7 +781,8 @@ export class Guard {
 
   private record(receipt: ToolCallReceipt, toolName: string, capability: string, reason: string): void {
     this.pushRecent(toolName, capability, receipt.decision, reason);
-    if (this.state?.config.receipts !== false && this.state) this.receipts.enqueue(receipt);
+    // SPEC §3.1, §7.4: a receipt is queued only when the owner turned receipts on.
+    if (this.state?.config.receipts === true) this.receipts.enqueue(receipt);
   }
 
   private pushRecent(tool: string, capability: string, decision: ToolCallReceipt['decision'], reason: string): void {
@@ -725,10 +866,31 @@ export class Guard {
     text: { title: string; description: string; impact: string },
     callKey: string,
     info: { classification: { capability: string; risk: string; server: string | null }; why: string; args: string[] },
+    binding: CallBinding,
   ): Promise<PushOutcome> {
     const config = st.config;
-    if (!config.canActOnBehalfOfUsers || !config.ownerUserId) {
-      return { kind: 'unavailable', code: 'delegation_not_permitted', text: 'this agent may not ask the owner in LumoAuth (delegation is off)' };
+    // An approval that cannot be redeemed releases nothing, so nobody is asked for one.
+    if (this.redeemUnsupported) return { kind: 'unavailable', code: REDEEM_UNSUPPORTED_CODE, text: REDEEM_UNSUPPORTED_TEXT };
+    // `auto`: a request reached only the inbox less than an hour ago. Each request counts against
+    // the plan's monthly number, so the calls of that hour are asked in OpenClaw without a new request.
+    if (config.approvals === 'auto' && this.now() < this.inboxOnlyUntil) return { kind: 'unavailable', code: INBOX_ONLY_CODE, text: INBOX_ONLY_TEXT };
+    /** No person could be asked: keep the reason for status and doctor. */
+    const unavailable = (code: string, text: string): PushOutcome => {
+      this.lastApprovalProblem = { at: rfc3339(this.now()), code, text };
+      this.writeStatusFile();
+      return { kind: 'unavailable', code, text };
+    };
+    // SPEC §11.7: the approval is for one exact call. A call without a digest is not asked about.
+    const bound = binding.bound;
+    if (!bound) {
+      return { kind: 'stopped', code: 'unbindable', text: `the arguments have no canonical form, so the call cannot be approved through LumoAuth (${binding.unbindable})` };
+    }
+    let details: CallAuthorizationDetails;
+    try {
+      details = callAuthorizationDetails(info.classification.capability, bound.callSha256);
+    } catch (err) {
+      if (!(err instanceof ActionNameTooLong)) throw err;
+      return { kind: 'stopped', code: 'tool_name', text: `${BINDING_REASON_TEXT.tool_name} (${err.message})` };
     }
     // Poll until 10 s before OpenClaw ends the hook; ask LumoAuth to keep the request open as long (§7.5).
     const pollMs = Math.max(10_000, (this.opts.hookTimeoutMs?.() ?? DEFAULT_HOOK_TIMEOUT_MS) - 10_000);
@@ -740,7 +902,7 @@ export class Guard {
         task_id: cut(`${HOST}-${callKey.startsWith('id:') ? callKey.slice(3) : randomBytes(8).toString('hex')}`, 128),
         reason: cut(text.description, 480),
         impact: text.impact,
-        on_behalf_of: config.ownerUserId,
+        // No `on_behalf_of`: LumoAuth asks the agent's own owner (every plan, no delegation switch).
         expires_in: Math.min(600, Math.max(60, Math.round(pollMs / 1000))),
         meta: {
           kind: 'tool_call',
@@ -754,18 +916,30 @@ export class Guard {
           args: info.args,
           arguments_sha256: base.arguments_sha256 ?? '',
         },
+        authorization_details: details,
       });
     } catch (err) {
-      return { kind: 'unavailable', code: 'error', text: (err as Error).message };
+      // A refusal with a known code gets its own sentence, never the server's words.
+      const code = err instanceof LumoAuthError ? err.code : undefined;
+      if (code !== undefined && Object.hasOwn(CREATE_REFUSAL_TEXT, code)) return unavailable(code, CREATE_REFUSAL_TEXT[code]!);
+      return unavailable('error', cut(String((err as Error)?.message ?? 'the request failed'), 300));
     }
-    if (created.kind === 'email_fallback_sent') return { kind: 'unavailable', code: 'email_fallback_sent', text: 'no approval channel reached the owner (an e-mail was sent instead)' };
-    if (created.kind === 'no_enrolled_device') return { kind: 'unavailable', code: 'no_enrolled_device', text: 'the owner has no LumoAuth app enrolled and no approval channel is set up' };
-    if (created.kind === 'delegation_not_permitted') return { kind: 'unavailable', code: 'delegation_not_permitted', text: 'this agent may not act on behalf of the owner' };
+    // The next three answers belong to a request that names a user. This plugin sends none; the code stays for a server that still gives them.
+    if (created.kind === 'email_fallback_sent') return unavailable('email_fallback_sent', 'no approval channel reached the owner (an e-mail was sent instead)');
+    if (created.kind === 'no_enrolled_device') return unavailable('no_enrolled_device', 'the owner has no LumoAuth app enrolled and no approval channel is set up');
+    if (created.kind === 'delegation_not_permitted') return unavailable('delegation_not_permitted', 'this agent may not act on behalf of the owner');
+    if (config.approvals === 'auto' && reachedOnlyInbox(created.delivery)) {
+      // Nobody was notified. `auto` asks in OpenClaw now, and does not ask LumoAuth again for one hour.
+      // The request that exists is left to expire: nothing redeems it, so an answer to it runs nothing.
+      this.inboxOnlyUntil = this.now() + INBOX_ONLY_PAUSE_MS;
+      return unavailable(INBOX_ONLY_CODE, INBOX_ONLY_TEXT);
+    }
     const token = created.approvalToken!;
     const where = approvalWhere(created.delivery);
-    const pending: PendingApproval = { since: rfc3339(this.now()), tool: cut(base.tool, 80), capability: c.capability, where };
+    const pending: PendingApproval = { since: rfc3339(this.now()), tool: cut(base.tool, 80), capability: c.capability, where, ...(created.approvalUrl ? { url: created.approvalUrl } : {}) };
     this.pendingApprovals.add(pending);
-    this.logger.info(`LumoAuth Guard: waiting for approval ${where} (${pending.tool}, ${c.capability})`);
+    this.lastApprovalProblem = null;
+    this.logger.info(`LumoAuth Guard: waiting for approval ${where} (${pending.tool}, ${c.capability})${pending.url ? `. The owner answers at ${pending.url}` : ''}`);
     this.writeStatusFile();
     try {
       const expiresAt = created.expiresAt ? Date.parse(created.expiresAt) : NaN;
@@ -774,21 +948,79 @@ export class Guard {
       let errors = 0;
       while (this.now() < stopAt) {
         await sleep(PUSH_POLL_MS);
+        let status: string;
         try {
-          const status = await st.client.approvalStatus(token);
+          status = await st.client.approvalStatus(token);
           errors = 0;
-          if (status === 'approved') return { kind: 'approved' };
-          if (status === 'denied') return { kind: 'refused' };
-          if (status === 'expired') return { kind: 'expired', where };
         } catch {
           if (++errors >= 5) return { kind: 'expired', where };
+          continue;
         }
+        // Outside the poll's own error handling: the redemption is tried once, and its failure ends the call.
+        if (status === 'approved') return await this.redeemApproved(st, token, bound, binding.unchanged);
+        if (status === 'denied') return { kind: 'refused' };
+        if (status === 'expired') return { kind: 'expired', where };
       }
       return { kind: 'expired', where };
     } finally {
       this.pendingApprovals.delete(pending);
       this.writeStatusFile();
     }
+  }
+
+  /**
+   * SPEC §11.7: after the status `approved` and before the call runs, use the
+   * approval for this exact call. Only `redeemed: true` gives `approved`;
+   * every other answer and every failure of the request stops the call.
+   */
+  private async redeemApproved(st: LoadedState, token: string, bound: BoundCall, unchanged: () => boolean): Promise<PushOutcome> {
+    const changed: PushOutcome = { kind: 'stopped', code: 'call_changed', text: BINDING_REASON_TEXT.call_changed };
+    // The call that the host holds now must be the call that the person saw.
+    if (!unchanged()) return changed;
+    const notReleased = (detail: string, why: string): PushOutcome => ({
+      kind: 'stopped',
+      code: 'call_changed',
+      detail,
+      text: `The owner approved this call, but LumoAuth did not release the approval for it: ${why} (${detail})`,
+    });
+    let result;
+    try {
+      result = await st.client.redeemApproval(token, bound.callSha256);
+    } catch (err) {
+      // The use may or may not be recorded. The call does not run.
+      // Only a network failure's own text goes to the model: it holds the host and a short reason.
+      // Other messages can hold the approval token (in the path) or text from the server.
+      const e = err instanceof LumoAuthError ? err : undefined;
+      if (e?.kind === 'network') return notReleased('unreachable', cut(e.message, 200));
+      if (e?.kind === 'auth') return notReleased('not_authorized', "LumoAuth did not accept the agent's token");
+      this.logger.warn(`LumoAuth Guard: the redemption request failed: ${cut(String((err as Error)?.message ?? err), 200).replaceAll(token, '[token]')}`);
+      return notReleased('request_failed', 'the request to LumoAuth failed');
+    }
+    if (result.redeemed !== true) {
+      if (result.kind === 'refused') {
+        const why = Object.hasOwn(REDEEM_REFUSAL_TEXT, result.code) ? REDEEM_REFUSAL_TEXT[result.code]! : 'LumoAuth refused';
+        return notReleased(result.code, `${why}, HTTP ${result.status}`);
+      }
+      if (result.kind === 'unsupported') {
+        this.markRedeemUnsupported();
+        return notReleased(REDEEM_UNSUPPORTED_CODE, `${REDEEM_UNSUPPORTED_TEXT}, HTTP ${result.status}`);
+      }
+      return notReleased('invalid_answer', `LumoAuth did not answer with a redemption, HTTP ${result.status}`);
+    }
+    // Last step before the call runs: the arguments may have changed while LumoAuth answered.
+    if (!unchanged()) return changed;
+    return { kind: 'approved' };
+  }
+
+  /** The LumoAuth deployment has no redeem route: say it once, and stop asking for approvals there. */
+  private markRedeemUnsupported(): void {
+    this.redeemUnsupported = true;
+    this.approvalBindingIssue = REDEEM_UNSUPPORTED_NOTICE;
+    if (!this.saidRedeemUnsupported) {
+      this.saidRedeemUnsupported = true;
+      this.logger.warn(`LumoAuth Guard: ${REDEEM_UNSUPPORTED_NOTICE}`);
+    }
+    this.writeStatusFile();
   }
 
   // -------------------------------------------------------------------------
@@ -821,16 +1053,32 @@ export class Guard {
     }
   }
 
-  /** llm_output (only registered when conversation access is allowed): model tokens for §7.6. */
+  /**
+   * llm_output (only registered when conversation access is allowed): model
+   * tokens for §7.6. Nothing is counted while `reportUsage` is off (§3.1).
+   */
   onLlmOutput(event: LlmOutputEvent): void {
-    const total = event?.usage?.total;
-    if (typeof total === 'number' && Number.isFinite(total) && total > 0) this.usageTokens += Math.round(total);
+    try {
+      if (this.loadState()?.config.reportUsage !== true) {
+        this.usageTokens = 0;
+        return;
+      }
+      const total = event?.usage?.total;
+      if (typeof total === 'number' && Number.isFinite(total) && total > 0) this.usageTokens += Math.round(total);
+    } catch (err) {
+      this.logger.warn(`LumoAuth Guard: llm_output: ${(err as Error).message}`);
+    }
   }
 
   async flushUsage(): Promise<void> {
     if (this.usageTokens <= 0) return;
     const st = this.loadState();
     if (!st) return;
+    // SPEC §3.1, §7.6: usage is sent only when the owner turned it on.
+    if (st.config.reportUsage !== true) {
+      this.usageTokens = 0;
+      return;
+    }
     const tokens = Math.min(this.usageTokens, 100_000_000);
     this.usageTokens -= tokens;
     try {
@@ -858,6 +1106,8 @@ export class Guard {
         : null,
       lastError: this.snapshots.lastError ? { at: rfc3339(this.snapshots.lastError.atMs), kind: this.snapshots.lastError.kind, message: this.snapshots.lastError.message } : null,
       serverModeIssue: this.serverModeIssue,
+      approvalBindingIssue: this.approvalBindingIssue,
+      lastApprovalProblem: this.lastApprovalProblem,
       receipts: this.receipts.snapshot(),
       taintedSessions: this.taint.taintedSessions(this.now()),
       waitingForApproval: [...this.pendingApprovals].map((p) => ({ ...p, text: `Waiting for approval ${p.where}` })),
@@ -883,6 +1133,11 @@ function safePackageRoot(): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** The tool name exactly as the host gives it (never shortened, never cleaned); `ctx.toolName` when the event has none. */
+function hostToolName(event: BeforeToolCallEvent | undefined, ctx: ToolHookContext | undefined): string {
+  return typeof event?.toolName === 'string' && event.toolName ? event.toolName : String(ctx?.toolName ?? 'unknown');
 }
 
 function safeToolName(event: BeforeToolCallEvent | undefined): string {

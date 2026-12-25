@@ -65,7 +65,7 @@ fs.writeFileSync(p, JSON.stringify(c, null, 2));
 docker exec -d "$CONTAINER" bash -c "PORT=$MOCK_LLM_PORT TOOL_CALL_FILE=/tmp/e2e-tool-call.json LOG=/tmp/e2e-mock-llm.log node /e2e/mock-llm.mjs > /tmp/e2e-mock-llm.out 2>&1"
 
 echo "› Starting openclaw lumoauth setup (log: $CONTAINER:$SETUP_LOG)"
-docker exec -d "$CONTAINER" bash -c "cd /root && $CA_ENV openclaw lumoauth setup --url '$LUMOAUTH_URL' --preset assistant --approvals auto --yes --name '$AGENT_NAME' > $SETUP_LOG 2>&1; echo \"exit=\$?\" >> $SETUP_LOG"
+docker exec -d "$CONTAINER" bash -c "cd /root && $CA_ENV openclaw lumoauth setup --url '$LUMOAUTH_URL' --preset assistant --approvals auto --receipts --yes --name '$AGENT_NAME' > $SETUP_LOG 2>&1; echo \"exit=\$?\" >> $SETUP_LOG"
 
 for _ in $(seq 1 120); do
   if docker exec "$CONTAINER" grep -qE 'Check that the page shows|✗|exit=' "$SETUP_LOG" 2>/dev/null; then

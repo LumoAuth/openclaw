@@ -21,6 +21,12 @@ export interface ReceiptQueueOptions {
    * exits are appended here and sent by the next process that starts the Guard.
    */
   spoolPath?: string | undefined;
+  /**
+   * True while the owner has receipts off (SPEC §3.1, §7.4). Then nothing is
+   * sent or written to the spool file, and what was queued, held or spooled
+   * earlier is discarded.
+   */
+  disabled?: (() => boolean) | undefined;
 }
 
 export interface ReceiptStats {
@@ -48,7 +54,7 @@ const MAX_BACKOFF_MS = 5 * 60_000;
 export class ReceiptQueue {
   private queue: ToolCallReceipt[] = [];
   private readonly pendingByKey = new Map<string, PendingEntry>();
-  private readonly opts: Required<Omit<ReceiptQueueOptions, 'log' | 'spoolPath'>> & Pick<ReceiptQueueOptions, 'log' | 'spoolPath'>;
+  private readonly opts: Required<Omit<ReceiptQueueOptions, 'log' | 'spoolPath' | 'disabled'>> & Pick<ReceiptQueueOptions, 'log' | 'spoolPath' | 'disabled'>;
   private timer: NodeJS.Timeout | undefined;
   private flushing: Promise<void> | undefined;
   private failures = 0;
@@ -86,6 +92,18 @@ export class ReceiptQueue {
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+  }
+
+  private off(): boolean {
+    return this.opts.disabled?.() === true;
+  }
+
+  /** Forget every queued and held receipt (receipts are off). They are not counted as sent or dropped. */
+  discard(): number {
+    const n = this.queue.length + this.pendingByKey.size;
+    this.queue = [];
+    this.pendingByKey.clear();
+    return n;
   }
 
   enqueue(receipt: ToolCallReceipt): void {
@@ -141,6 +159,10 @@ export class ReceiptQueue {
    * held receipts included (without outcome), to the spool file.
    */
   spoolNow(): number {
+    if (this.off()) {
+      this.discard();
+      return 0;
+    }
     const path = this.opts.spoolPath;
     const all = [...this.queue, ...[...this.pendingByKey.values()].map((e) => e.receipt)];
     if (!path || all.length === 0) return 0;
@@ -159,6 +181,11 @@ export class ReceiptQueue {
   claimSpool(): number {
     const path = this.opts.spoolPath;
     if (!path || !existsSync(path)) return 0;
+    if (this.off()) {
+      // Receipts are off: what an earlier process recorded is not sent either.
+      rmSync(path, { force: true });
+      return 0;
+    }
     const claimed = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.claim`;
     let text: string;
     try {
@@ -191,6 +218,7 @@ export class ReceiptQueue {
 
   /** Flush queued receipts (one flush at a time; honours the back-off). */
   flush(force = false): Promise<void> {
+    if (this.off()) this.discard();
     if (this.flushing) return this.flushing;
     if (!force && this.opts.now() < this.stats.nextAttemptAtMs) return Promise.resolve();
     this.flushing = this.doFlush().finally(() => {
@@ -201,6 +229,11 @@ export class ReceiptQueue {
 
   private async doFlush(): Promise<void> {
     while (this.queue.length > 0) {
+      // Receipts were turned off while this flush ran: send nothing more.
+      if (this.off()) {
+        this.discard();
+        return;
+      }
       const batch = this.queue.slice(0, this.opts.batchSize);
       try {
         await this.opts.send(batch);

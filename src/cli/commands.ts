@@ -142,10 +142,31 @@ export interface SetupOptions {
   org?: string;
   preset?: string;
   approvals?: string;
+  /** --receipts / --no-receipts; undefined asks (default no). */
+  receipts?: boolean | undefined;
+  /** --report-usage / --no-report-usage; undefined asks (default no). */
+  reportUsage?: boolean | undefined;
   name?: string;
   yes?: boolean;
   force?: boolean;
 }
+
+/** A yes/no question whose default is no. */
+async function askYesNo(io: CliIo, question: string): Promise<boolean> {
+  for (;;) {
+    const answer = (await io.prompt!(`${question} [y/N]: `)).trim().toLowerCase();
+    if (answer === '' || answer === 'n' || answer === 'no') return false;
+    if (answer === 'y' || answer === 'yes') return true;
+    io.out('  Answer y or n.');
+  }
+}
+
+/** OpenClaw gives a plugin the model's token numbers only with this switch (SPEC §7.6). */
+export function hostGivesUsage(hostConfig: OpenClawConfigLike | undefined): boolean {
+  return hostConfig?.plugins?.entries?.[PLUGIN_ID]?.hooks?.allowConversationAccess === true;
+}
+
+export const USAGE_ACCESS_COMMAND = `openclaw config set plugins.entries.${PLUGIN_ID}.hooks.allowConversationAccess true`;
 
 export async function setupCommand(deps: CommandDeps, opts: SetupOptions): Promise<void> {
   const { io, home } = deps;
@@ -206,6 +227,24 @@ export async function setupCommand(deps: CommandDeps, opts: SetupOptions): Promi
   const checklist = capabilityChecklist(preset, servers);
   io.out(`  ${s.green('✓')} Preset ${s.bold(preset)}: ${checklist.length} capabilities to choose from; approvals: ${approvals}`);
   io.out(s.dim('    The approval page starts with those ticked that only read. You tick what else the agent may do without asking.'));
+
+  // Reporting is opt-in (SPEC §3.1, §8.1 step 3): without a yes, nothing is reported.
+  // An approval request is not reporting; it is how a person approves.
+  let receipts = opts.receipts;
+  if (receipts === undefined && interactive) {
+    io.out();
+    io.out("  LumoAuth can keep an audit log of the Guard's decisions. Each entry names the tool, the decision");
+    io.out('  and how the call ended, with a SHA-256 digest of the arguments, never their values.');
+    receipts = await askYesNo(io, '  Send a receipt for each decision to LumoAuth?');
+  }
+  let reportUsage = opts.reportUsage;
+  if (reportUsage === undefined && interactive) {
+    io.out();
+    io.out('  LumoAuth can count the model tokens that the agent uses, for the token budgets that you set for it.');
+    reportUsage = await askYesNo(io, '  Send the number of tokens to LumoAuth once a minute?');
+  }
+  receipts = receipts === true;
+  reportUsage = reportUsage === true;
   io.out();
 
   // Step 3: key.
@@ -230,7 +269,9 @@ export async function setupCommand(deps: CommandDeps, opts: SetupOptions): Promi
     host_label: host.slice(0, 100),
     jwks: { keys: [{ ...jwk, kid, use: 'sig', alg: 'ES256' }] },
     capabilities: checklist,
-    delegation: approvals === 'auto' || approvals === 'lumoauth',
+    // The Guard asks the agent's own owner (a request without on_behalf_of), which needs no
+    // delegation switch. So setup does not ask for the right to act on behalf of users.
+    delegation: false,
     inventory: { tools: toolCount, mcp_servers: servers.map((n) => ({ name: n.slice(0, 64) })) },
   };
   const fetchFn = deps.fetchFn ?? defaultFetch;
@@ -304,7 +345,8 @@ export async function setupCommand(deps: CommandDeps, opts: SetupOptions): Promi
     taint: { ...DEFAULTS.taint, escalate: [...DEFAULTS.taint.escalate] },
     refreshSeconds: DEFAULTS.refreshSeconds,
     offlineGraceSeconds: DEFAULTS.offlineGraceSeconds,
-    receipts: DEFAULTS.receipts,
+    receipts,
+    reportUsage,
     rememberApprovals: DEFAULTS.rememberApprovals,
     approvalDetails: DEFAULTS.approvalDetails,
     extraProtectedPaths: [],
@@ -318,6 +360,7 @@ export async function setupCommand(deps: CommandDeps, opts: SetupOptions): Promi
   }
   home.writeConfig(config);
   io.out(`${s.green('✓')} Saved ${home.configPath}`);
+  io.out(`  Receipts: ${receipts ? 'on' : 'off'}. Token counts: ${reportUsage ? 'on' : 'off'}. To change them, set \`receipts\` or \`reportUsage\` in config.json.`);
 
   // Configure OpenClaw.
   const needTimeout = mayUseLumoAuthApprovals(config) && effectiveHookTimeoutMs(deps.hostConfig) < 150_000;
@@ -350,6 +393,12 @@ export async function setupCommand(deps: CommandDeps, opts: SetupOptions): Promi
   } else if (needTimeout) {
     io.out(s.dim('  Restart the gateway if it does not reload by itself: openclaw gateway restart'));
   }
+  // Setup never turns on conversation access by itself: the owner does (SPEC §7.6, §10.1).
+  if (reportUsage && !hostGivesUsage(deps.hostConfig)) {
+    io.out(`${s.yellow('!')} Token counts are on, but OpenClaw gives a plugin the model's token numbers only when you allow it. Run:`);
+    io.out(`    ${USAGE_ACCESS_COMMAND}`);
+    io.out('    openclaw gateway restart');
+  }
 
   // Self-test.
   io.out();
@@ -362,10 +411,15 @@ export async function setupCommand(deps: CommandDeps, opts: SetupOptions): Promi
     const me = await client.me();
     caps = Array.isArray(me.capabilities) ? me.capabilities.filter((c): c is string => typeof c === 'string') : caps;
     io.out(`  ${s.green('✓')} Token (private_key_jwt + DPoP) and capability snapshot: agent ${me.identity?.status ?? 'unknown'}`);
-    await client.reportToolCalls([
-      { tool: 'lumoauth.selftest', decision: 'allowed', outcome: 'succeeded', arguments_sha256: argumentsSha256({}), occurred_at: rfc3339(now()) },
-    ]);
-    io.out(`  ${s.green('✓')} Audit receipt delivered (tool lumoauth.selftest)`);
+    // SPEC §8.1 step 7: the test receipt is sent only when receipts are on.
+    if (config.receipts) {
+      await client.reportToolCalls([
+        { tool: 'lumoauth.selftest', decision: 'allowed', outcome: 'succeeded', arguments_sha256: argumentsSha256({}), occurred_at: rfc3339(now()) },
+      ]);
+      io.out(`  ${s.green('✓')} Audit receipt delivered (tool lumoauth.selftest)`);
+    } else {
+      io.out(`  ${s.dim('-')} Audit receipt: skipped (receipts are off)`);
+    }
     selfTestOk = true;
   } catch (err) {
     selfTestError = (err as Error).message;
@@ -465,11 +519,14 @@ export async function statusCommand(deps: CommandDeps, opts: StatusOptions): Pro
           refreshSeconds: config.refreshSeconds,
           offlineGraceSeconds: config.offlineGraceSeconds,
           receipts: config.receipts,
+          reportUsage: config.reportUsage,
           rememberApprovals: config.rememberApprovals,
           approvalDetails: config.approvalDetails,
           delegation: config.canActOnBehalfOfUsers,
         }
       : null,
+    // Token counts reach the plugin only when OpenClaw allows it (plugins.entries.lumoauth.hooks.allowConversationAccess).
+    usageAllowedByHost: hostGivesUsage(deps.hostConfig),
     configIssues: loaded.issues,
     connectivity: live ?? null,
     hookTimeoutMs: effectiveHookTimeoutMs(deps.hostConfig),
@@ -480,6 +537,8 @@ export async function statusCommand(deps: CommandDeps, opts: StatusOptions): Pro
           snapshot: gateway.snapshot,
           lastError: gateway.lastError,
           serverModeIssue: gateway.serverModeIssue,
+          approvalBindingIssue: typeof gateway.approvalBindingIssue === 'string' ? gateway.approvalBindingIssue : null,
+          lastApprovalProblem: gateway.lastApprovalProblem && typeof gateway.lastApprovalProblem === 'object' ? gateway.lastApprovalProblem : null,
           receipts: gateway.receipts,
           taintedSessions: gateway.taintedSessions,
           waitingForApproval: Array.isArray(gateway.waitingForApproval) ? gateway.waitingForApproval : [],
@@ -507,6 +566,9 @@ export async function statusCommand(deps: CommandDeps, opts: StatusOptions): Pro
   row('Preset', config.preset);
   row('Decisions', `${config.decisionMode}; not granted → ${config.onUngranted === 'ask' ? 'ask' : 'block'}; approvals ${config.approvals}${config.approvalDetails === 'none' ? ' (LumoAuth requests without argument values)' : ''}`);
   row('Taint', config.taint.enabled ? `on, ${Math.round(config.taint.windowSeconds / 60)} min, escalates ${config.taint.escalate.join(', ')}` : 'off');
+  const usageBlocked = config.reportUsage && !hostGivesUsage(deps.hostConfig);
+  row('Reporting', `receipts ${config.receipts ? 'on' : 'off'}, token counts ${config.reportUsage ? 'on' : 'off'}${usageBlocked ? " (not sent yet: OpenClaw does not give the plugin the model's token numbers)" : ''}`);
+  if (usageBlocked) io.out(`  ${' '.repeat(14)} Run: ${USAGE_ACCESS_COMMAND}, then restart the gateway`);
   row('Lock', lock ? s.red(`LOCKED since ${lock.at}${lock.reason ? `: ${lock.reason}` : ''} (openclaw lumoauth unlock)`) : 'off');
   for (const issue of loaded.issues) io.out(`  ${s.yellow('!')} config.json ${issue}`);
   if (live) {
@@ -525,12 +587,22 @@ export async function statusCommand(deps: CommandDeps, opts: StatusOptions): Pro
     io.out();
     io.out(`  ${s.bold('Last report from OpenClaw')} ${s.dim(`(process ${gateway.pid ?? '?'}, ${gateway.updatedAt}${gatewayFresh ? '' : '; it may not be running'})`)}`);
     const r = gateway.receipts ?? {};
-    io.out(`    Receipts: ${r.sent ?? 0} sent, ${r.queued ?? 0} queued, ${r.pending ?? 0} running, ${r.dropped ?? 0} dropped${r.rejected ? `, ${r.rejected} refused` : ''}`);
+    if (config.receipts || r.sent || r.queued || r.pending) {
+      io.out(`    Receipts: ${r.sent ?? 0} sent, ${r.queued ?? 0} queued, ${r.pending ?? 0} running, ${r.dropped ?? 0} dropped${r.rejected ? `, ${r.rejected} refused` : ''}`);
+    } else {
+      io.out('    Receipts: off');
+    }
     for (const w of Array.isArray(gateway.waitingForApproval) ? gateway.waitingForApproval : []) {
       io.out(`    ${s.yellow('…')} Waiting for approval ${w.where}: ${w.tool} (${w.capability}) since ${w.since}`);
+      if (typeof w.url === 'string' && w.url) io.out(`      The owner answers at ${w.url}`);
+    }
+    const problem = gateway.lastApprovalProblem;
+    if (problem && typeof problem === 'object' && typeof problem.text === 'string' && problem.text) {
+      io.out(`    ${s.yellow('!')} LumoAuth could not ask the owner at ${String(problem.at ?? '?')} (${String(problem.code ?? 'error')}): ${problem.text}`);
     }
     if (gateway.lastError) io.out(`    ${s.yellow('!')} Last refresh failed: ${gateway.lastError.message}`);
     if (gateway.serverModeIssue) io.out(`    ${s.yellow('!')} ${gateway.serverModeIssue}`);
+    if (typeof gateway.approvalBindingIssue === 'string' && gateway.approvalBindingIssue) io.out(`    ${s.yellow('!')} ${gateway.approvalBindingIssue}`);
     const recent = Array.isArray(gateway.recent) ? gateway.recent.slice(0, 10) : [];
     if (recent.length) {
       io.out('    Recent decisions:');

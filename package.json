@@ -44,7 +44,7 @@
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "test": "node --test --test-reporter=spec \"test/**/*.test.ts\"",
+    "test": "node --import ./test/helpers/loopback-only.ts --test --test-reporter=spec \"test/**/*.test.ts\"",
     "sync-contract": "node scripts/sync-contract.mjs",
     "check-contract": "node scripts/sync-contract.mjs --check",
     "prepack": "npm run build"

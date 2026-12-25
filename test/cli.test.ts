@@ -14,7 +14,7 @@ import {
   unlockCommand,
   type CommandDeps,
 } from '../src/cli/commands.ts';
-import { registerLumoauthCli } from '../src/cli/register.ts';
+import { registerLumoauthCli, setupOptionsFrom } from '../src/cli/register.ts';
 import { resolveHostPaths } from '../src/host/host-env.ts';
 import { keyFingerprint } from '../src/lumoauth/crypto.ts';
 import { MockLumoAuth, ORIGIN } from './helpers/mock-lumoauth.ts';
@@ -61,7 +61,7 @@ describe('setup', () => {
     ];
     const hostConfig: any = { mcp: { servers: { github: { command: 'gh-mcp' }, 'My Mail': { url: 'https://x' }, off: { enabled: false } } } };
     const d = deps({}, hostConfig);
-    await setupCommand(d, { url: `${ORIGIN}/orgs/acme/portal`, preset: 'builder', approvals: 'auto', yes: true, name: 'Test agent' });
+    await setupCommand(d, { url: `${ORIGIN}/orgs/acme/portal`, preset: 'builder', approvals: 'auto', receipts: true, yes: true, name: 'Test agent' });
     const out = d.io.text();
     assert.equal(d.io.exitCode, 0, out);
 
@@ -73,7 +73,10 @@ describe('setup', () => {
     assert.ok(out.includes(keyFingerprint(config.keyId)));
     assert.match(out, /Granted without asking \(3\)/);
     assert.match(out, /Audit receipt delivered/);
+    assert.match(out, /Receipts: on\. Token counts: off\. To change them, set `receipts` or `reportUsage` in config\.json\./);
     assert.match(out, /Doctor/);
+    assert.equal(config.receipts, true);
+    assert.equal(config.reportUsage, false);
 
     // Files.
     assert.equal(statSync(m.guardHome.keyPath).mode & 0o777, 0o600);
@@ -81,7 +84,9 @@ describe('setup', () => {
     assert.equal(statSync(m.guardDir).mode & 0o777, 0o700);
     assert.match(config.agentId, /^agt_/);
     assert.equal(config.preset, 'builder');
-    assert.equal(config.canActOnBehalfOfUsers, true);
+    // The answer's can_act_on_behalf_of_users is stored as it came (off: setup did not ask for it).
+    assert.equal(config.canActOnBehalfOfUsers, false);
+    assert.equal(config.approvals, 'auto');
     assert.equal(config.issuer, `${ORIGIN}/orgs/acme/api/v1`);
     assert.ok(!readFileSync(m.guardHome.configPath, 'utf8').includes('PRIVATE KEY'));
     assert.ok(!out.includes('PRIVATE KEY') && !out.includes('at_'), 'no key or token printed');
@@ -91,7 +96,8 @@ describe('setup', () => {
     assert.equal(req.name, 'Test agent');
     assert.equal(req.host, 'openclaw');
     assert.equal(req.host_label, 'test-box');
-    assert.equal(req.delegation, true);
+    // LumoAuth approvals ask the agent's owner and need no delegation, so setup does not ask for it.
+    assert.equal(req.delegation, false);
     assert.equal(req.jwks.keys.length, 1);
     assert.equal(req.jwks.keys[0].d, undefined, 'public key only');
     assert.deepEqual(req.inventory.mcp_servers, [{ name: 'github' }, { name: 'My Mail' }]);
@@ -107,6 +113,54 @@ describe('setup', () => {
 
     // Self-test receipt.
     assert.ok(mock.receipts.some((r) => r.tool === 'lumoauth.selftest' && r.decision === 'allowed'));
+  });
+
+  const selfTestReceipts = () => mock.receipts.filter((r) => r.tool === 'lumoauth.selftest').length;
+  const receiptPosts = () => mock.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/agents/me/tool-calls')).length;
+  const savedConfig = () => JSON.parse(readFileSync(m.guardHome.configPath, 'utf8'));
+
+  test('--yes without --receipts or --report-usage: both are off, the self-test sends no receipt', async () => {
+    const postsBefore = receiptPosts();
+    const d = deps();
+    await setupCommand(d, { url: `${ORIGIN}/orgs/acme`, yes: true });
+    const out = d.io.text();
+    assert.equal(d.io.exitCode, 0, out);
+    const config = savedConfig();
+    assert.equal(config.receipts, false, 'the key is written, as false');
+    assert.equal(config.reportUsage, false, 'the key is written, as false');
+    assert.match(out, /Receipts: off\. Token counts: off\. To change them, set `receipts` or `reportUsage` in config\.json\./);
+    assert.match(out, /Audit receipt: skipped \(receipts are off\)/);
+    assert.doesNotMatch(out, /Audit receipt delivered/);
+    assert.match(out, /Token \(private_key_jwt \+ DPoP\) and capability snapshot: agent active/, 'the rest of the self-test still runs');
+    assert.equal(receiptPosts(), postsBefore, 'no request to /agents/me/tool-calls');
+    assert.doesNotMatch(out, /allowConversationAccess/);
+  });
+
+  test('--no-receipts and --no-report-usage say no without a question', async () => {
+    const before = selfTestReceipts();
+    const d = deps();
+    await setupCommand(d, { url: `${ORIGIN}/orgs/acme`, receipts: false, reportUsage: false, yes: true });
+    assert.equal(savedConfig().receipts, false);
+    assert.equal(savedConfig().reportUsage, false);
+    assert.equal(selfTestReceipts(), before);
+  });
+
+  test('--report-usage: on in config.json; setup prints the OpenClaw command and does not change that switch itself', async () => {
+    const hostConfig: any = {};
+    const d = deps({}, hostConfig);
+    await setupCommand(d, { url: `${ORIGIN}/orgs/acme`, reportUsage: true, yes: true });
+    const out = d.io.text();
+    assert.equal(savedConfig().reportUsage, true);
+    assert.equal(savedConfig().receipts, false);
+    assert.match(out, /Receipts: off\. Token counts: on\./);
+    assert.ok(out.includes('openclaw config set plugins.entries.lumoauth.hooks.allowConversationAccess true'), out);
+    assert.equal(hostConfig.plugins.entries.lumoauth.hooks?.allowConversationAccess, undefined, 'the owner turns it on');
+
+    // When OpenClaw already gives the plugin the numbers, there is nothing to run.
+    const allowed: any = { plugins: { entries: { lumoauth: { hooks: { allowConversationAccess: true } } } } };
+    const d2 = deps({}, allowed);
+    await setupCommand(d2, { url: `${ORIGIN}/orgs/acme`, reportUsage: true, yes: true, force: true });
+    assert.doesNotMatch(d2.io.text(), /config set plugins\.entries\.lumoauth\.hooks\.allowConversationAccess/);
   });
 
   test('the number of ticked capabilities is the one LumoAuth reports, never the preset\'s own count', async () => {
@@ -164,6 +218,52 @@ describe('setup', () => {
     await setupCommand(d, { approvals: 'host' });
     assert.equal(JSON.parse(readFileSync(m.guardHome.configPath, 'utf8')).preset, 'observer');
   });
+
+  /** A terminal whose questions are recorded. */
+  function terminal(answers: string[]) {
+    const io = captureIo({ tty: true, answers });
+    const questions: string[] = [];
+    const ask = io.prompt!;
+    io.prompt = async (q: string) => {
+      questions.push(q);
+      return ask(q);
+    };
+    return { io, questions };
+  }
+
+  test('interactive: asks the two reporting questions; Enter means no for both', async () => {
+    const before = selfTestReceipts();
+    const { io, questions } = terminal([`${ORIGIN}/orgs/acme/portal`, '1', '', '']);
+    await setupCommand(deps({ io }), { approvals: 'host' });
+    assert.deepEqual(questions.slice(2), ['  Send a receipt for each decision to LumoAuth? [y/N]: ', '  Send the number of tokens to LumoAuth once a minute? [y/N]: ']);
+    const out = io.text();
+    assert.match(out, /Each entry names the tool, the decision\n\s+and how the call ended, with a SHA-256 digest of the arguments, never their values\./);
+    assert.match(out, /for the token budgets that you set for it/);
+    assert.equal(savedConfig().receipts, false);
+    assert.equal(savedConfig().reportUsage, false);
+    assert.match(out, /skipped \(receipts are off\)/);
+    assert.equal(selfTestReceipts(), before);
+  });
+
+  test('interactive: y turns receipts on and n keeps token counts off; another answer is asked again', async () => {
+    const before = selfTestReceipts();
+    const { io, questions } = terminal([`${ORIGIN}/orgs/acme/portal`, '1', 'maybe', 'Y', 'no']);
+    await setupCommand(deps({ io }), { approvals: 'host' });
+    assert.equal(questions.filter((q) => q.includes('Send a receipt')).length, 2, 'asked again after "maybe"');
+    assert.equal(savedConfig().receipts, true);
+    assert.equal(savedConfig().reportUsage, false);
+    assert.match(io.text(), /Receipts: on\. Token counts: off\./);
+    assert.equal(selfTestReceipts(), before + 1);
+  });
+
+  test('interactive: a flag answers its question, so setup does not ask it', async () => {
+    const { io, questions } = terminal([`${ORIGIN}/orgs/acme/portal`, '1', 'y']);
+    await setupCommand(deps({ io }), { approvals: 'host', receipts: false });
+    assert.equal(questions.some((q) => q.includes('Send a receipt')), false);
+    assert.equal(questions.filter((q) => q.includes('Send the number of tokens')).length, 1);
+    assert.equal(savedConfig().receipts, false);
+    assert.equal(savedConfig().reportUsage, true);
+  });
 });
 
 describe('URL and checklist helpers', () => {
@@ -192,6 +292,48 @@ describe('status, doctor, lock, unlock, reset', () => {
     const printed = JSON.parse(d.io.lines.join('\n'));
     assert.equal(printed.agent.agentId, agentId);
     assert.ok(!d.io.text().includes('PRIVATE KEY'));
+  });
+
+  test('status shows what is reported to LumoAuth', async () => {
+    setUpGuard(m.guardHome, mock, { config: { receipts: false, reportUsage: false } });
+    let d = deps();
+    const report: any = await statusCommand(d, { json: true, offline: true });
+    assert.equal(report.settings.receipts, false);
+    assert.equal(report.settings.reportUsage, false);
+    d = deps();
+    await statusCommand(d, { offline: true });
+    assert.match(d.io.text(), /Reporting\s+receipts off, token counts off$/m);
+
+    setUpGuard(m.guardHome, mock, { config: { receipts: true, reportUsage: true } });
+    d = deps();
+    await statusCommand(d, { offline: true });
+    assert.match(d.io.text(), /Reporting\s+receipts on, token counts on \(not sent yet: OpenClaw does not give the plugin the model's token numbers\)/);
+    assert.ok(d.io.text().includes('openclaw config set plugins.entries.lumoauth.hooks.allowConversationAccess true'));
+    d = deps({}, { plugins: { entries: { lumoauth: { hooks: { allowConversationAccess: true } } } } });
+    await statusCommand(d, { offline: true });
+    assert.match(d.io.text(), /Reporting\s+receipts on, token counts on$/m);
+  });
+
+  test('status: a config.json without the reporting keys reads as off; a wrong value is reported', async () => {
+    const { config } = setUpGuard(m.guardHome, mock);
+    const { receipts: _r, reportUsage: _u, ...rest } = config;
+    writeFileSync(m.guardHome.configPath, JSON.stringify(rest));
+    let d = deps();
+    await statusCommand(d, { offline: true });
+    assert.match(d.io.text(), /Reporting\s+receipts off, token counts off$/m);
+    writeFileSync(m.guardHome.configPath, JSON.stringify({ ...rest, receipts: 'yes' }));
+    d = deps();
+    await statusCommand(d, { offline: true });
+    assert.match(d.io.text(), /config\.json receipts: "yes" is not valid; using false/);
+    assert.match(d.io.text(), /Reporting\s+receipts off/);
+  });
+
+  test('status: the gateway report says "Receipts: off" when receipts are off and none were sent', async () => {
+    setUpGuard(m.guardHome, mock, { config: { receipts: false } });
+    writeFileSync(m.guardHome.statusPath, JSON.stringify({ updatedAt: new Date().toISOString(), receipts: { sent: 0, queued: 0, pending: 0, dropped: 0 }, recent: [] }));
+    const d = deps();
+    await statusCommand(d, { offline: true });
+    assert.match(d.io.text(), /^\s+Receipts: off$/m);
   });
 
   test('status when not set up', async () => {
@@ -307,6 +449,16 @@ describe('status, doctor, lock, unlock, reset', () => {
   });
 });
 
+describe('setup flags', () => {
+  test('--receipts and --report-usage map to booleans; without them the value is undefined, so setup asks or says no', () => {
+    assert.deepEqual([setupOptionsFrom({}).receipts, setupOptionsFrom({}).reportUsage], [undefined, undefined]);
+    assert.deepEqual([setupOptionsFrom({ receipts: true }).receipts, setupOptionsFrom({ reportUsage: true }).reportUsage], [true, true]);
+    assert.deepEqual([setupOptionsFrom({ receipts: false }).receipts, setupOptionsFrom({ reportUsage: false }).reportUsage], [false, false]);
+    assert.equal(setupOptionsFrom({ receipts: 'true' }).receipts, undefined, 'only a boolean counts');
+    assert.equal(setupOptionsFrom({ yes: true }).yes, true);
+  });
+});
+
 describe('commander wiring', () => {
   class FakeCommand {
     children = new Map<string, FakeCommand>();
@@ -348,6 +500,9 @@ describe('commander wiring', () => {
     const root = program.children.get('lumoauth')!;
     assert.deepEqual([...root.children.keys()], ['setup', 'status', 'doctor', 'lock', 'unlock', 'reset']);
     assert.ok(root.children.get('setup')!.options.some((o) => o.startsWith('--url')));
+    for (const flag of ['--receipts', '--no-receipts', '--report-usage', '--no-report-usage']) {
+      assert.ok(root.children.get('setup')!.options.includes(flag), flag);
+    }
     await root.children.get('lock')!.fn!(['from', 'cli'], {});
     assert.match(readFileSync(m.guardHome.lockPath, 'utf8'), /from cli/);
     await root.children.get('unlock')!.fn!({});

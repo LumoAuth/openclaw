@@ -117,6 +117,7 @@ export function register(api: OpenClawPluginApiLike, overrides: Partial<Construc
   api.on?.('after_tool_call', (event: AfterToolCallEvent, ctx: ToolHookContext) => guard.afterToolCall(event, ctx), { priority: HOOK_PRIORITY });
 
   // Usage (SPEC §7.6) needs conversation access, which the owner grants explicitly.
+  // The Guard counts and sends tokens only while `reportUsage` is true in config.json (SPEC §3.1).
   const access = currentHostConfig(api)?.plugins?.entries?.[PLUGIN_ID]?.hooks?.allowConversationAccess === true;
   if (access) api.on?.('llm_output', (event: LlmOutputEvent) => guard.onLlmOutput(event), { priority: HOOK_PRIORITY });
 
@@ -133,7 +134,7 @@ export function register(api: OpenClawPluginApiLike, overrides: Partial<Construc
     const config = ctx.config ?? currentHostConfig(api);
     const env = ctx.env ?? process.env;
     const paths = resolveHostPaths(ctx.stateDir && !env.OPENCLAW_STATE_DIR ? { ...env, OPENCLAW_STATE_DIR: ctx.stateDir } : env, config);
-    const checks = await runDoctor({ home: guard.home, hostConfig: config, paths, env, live: true });
+    const checks = await runDoctor({ home: guard.home, hostConfig: config, paths, env, live: true, fetchFn: overrides.fetchFn });
     return toAuditFindings(checks);
   });
 
@@ -184,9 +185,15 @@ function chatStatus(guard: Guard): string {
         ? `LumoAuth: agent ${snap.status}, ${snap.capabilities.length} capabilities (checked ${Math.round(age ?? 0)} s ago)`
         : `LumoAuth: no capability snapshot${guard.snapshots.lastError ? ` (${guard.snapshots.lastError.message})` : ''}`,
     );
-    for (const w of guard.pendingApprovals) lines.push(`Waiting for approval ${w.where}: ${w.tool} (${w.capability})`);
-    const r = guard.receipts.snapshot();
-    lines.push(`Receipts: ${r.sent} sent, ${r.queued} queued${r.dropped ? `, ${r.dropped} dropped` : ''}`);
+    for (const w of guard.pendingApprovals) lines.push(`Waiting for approval ${w.where}: ${w.tool} (${w.capability})${w.url ? `. The owner answers at ${w.url}` : ''}`);
+    if (guard.approvalBindingIssue) lines.push(guard.approvalBindingIssue);
+    const problem = guard.lastApprovalProblem;
+    if (problem) lines.push(`LumoAuth could not ask the owner at ${problem.at} (${problem.code}): ${problem.text}`);
+    lines.push(`Reporting: receipts ${c.receipts ? 'on' : 'off'}, token counts ${c.reportUsage ? 'on' : 'off'}`);
+    if (c.receipts) {
+      const r = guard.receipts.snapshot();
+      lines.push(`Receipts: ${r.sent} sent, ${r.queued} queued${r.dropped ? `, ${r.dropped} dropped` : ''}`);
+    }
     lines.push(`Agent page: ${agentPortalUrl(c)}`);
   }
   lines.push(lock ? `Lock: ON since ${lock.at}${lock.reason ? ` (${lock.reason})` : ''}` : 'Lock: off (/lumoauth lock to block every tool call)');

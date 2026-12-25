@@ -51,10 +51,16 @@ export function effectiveHookTimeoutMs(hostConfig: OpenClawConfigLike | undefine
   return DEFAULT_HOOK_TIMEOUT_MS;
 }
 
-/** Approvals may go through LumoAuth push (needs the long hook timeout). */
+/**
+ * Approvals may go through LumoAuth (needs the long hook timeout). The
+ * request asks the agent's own owner, so no delegation switch is read.
+ */
 export function mayUseLumoAuthApprovals(config: GuardConfig): boolean {
-  return config.approvals === 'lumoauth' || (config.approvals === 'auto' && config.canActOnBehalfOfUsers && !!config.ownerUserId);
+  return config.approvals === 'lumoauth' || config.approvals === 'auto';
 }
+
+const LUMOAUTH_APPROVALS =
+  "Approvals through LumoAuth: in the owner's approvals inbox, in the LumoAuth app when it is installed, and in Slack or Discord when an approval channel is set up.";
 
 function modeOf(path: string): number | undefined {
   try {
@@ -153,9 +159,20 @@ async function checkConnectivity(o: DoctorOptions, config: GuardConfig | null): 
   }
 }
 
-function checkApprovals(config: GuardConfig | null): DoctorCheck {
+function checkApprovals(config: GuardConfig | null, report: Record<string, any> | null): DoctorCheck {
   const id = 'guard.approvals';
   if (!config) return { id, level: 'info', finding: 'Not checked: the Guard is not set up.' };
+  // The running Guard found that LumoAuth has no redeem route (status.json; no request is made here).
+  const issue = report?.agentId === config.agentId && typeof report?.approvalBindingIssue === 'string' ? report.approvalBindingIssue.slice(0, 400) : '';
+  if (issue && mayUseLumoAuthApprovals(config)) {
+    return {
+      id,
+      level: 'warn',
+      finding: `${issue} (Reported by OpenClaw at ${typeof report?.updatedAt === 'string' ? report.updatedAt.slice(0, 40) : 'an unknown time'}.)`,
+      fix: 'Set "approvals": "host" in the Guard config.json to approve in OpenClaw, or grant the capabilities in LumoAuth.',
+    };
+  }
+  const problem = lastApprovalProblem(config, report);
   const host = 'OpenClaw asks in the Control UI and on chat channels that support approvals; runs with no one to answer (cron, heartbeat) are blocked.';
   switch (config.approvals) {
     case 'off':
@@ -163,16 +180,25 @@ function checkApprovals(config: GuardConfig | null): DoctorCheck {
     case 'host':
       return { id, level: 'ok', finding: `Approvals in OpenClaw. ${host}` };
     case 'lumoauth':
-      if (!config.canActOnBehalfOfUsers || !config.ownerUserId) {
-        return { id, level: 'critical', finding: 'Approvals are set to the LumoAuth app, but the agent may not act on behalf of its owner: every approval is refused.', fix: 'Turn on delegation for the agent in LumoAuth, or set "approvals": "auto".' };
-      }
-      return { id, level: 'ok', finding: "Approvals in the owner's LumoAuth app." };
-    default:
-      if (config.canActOnBehalfOfUsers && config.ownerUserId) {
-        return { id, level: 'ok', finding: "Approvals in the owner's LumoAuth app; OpenClaw's approval UI when the app cannot be reached." };
-      }
-      return { id, level: 'info', finding: `Approvals in OpenClaw (delegation is off in LumoAuth). ${host}` };
+      // With `lumoauth` a call is blocked when LumoAuth cannot ask the owner.
+      if (problem) return { id, level: 'warn', finding: `${LUMOAUTH_APPROVALS} ${problem}`, fix: 'Follow the sentence above, or set "approvals": "auto" in the Guard config.json to approve in OpenClaw when LumoAuth cannot ask.' };
+      return { id, level: 'ok', finding: LUMOAUTH_APPROVALS };
+    default: {
+      const finding = `${LUMOAUTH_APPROVALS} OpenClaw's own prompt when LumoAuth reaches no app and no channel.`;
+      // With `auto` the call was asked in OpenClaw, so this is information.
+      return problem ? { id, level: 'info', finding: `${finding} ${problem}` } : { id, level: 'ok', finding };
+    }
   }
+}
+
+/** The last time that the running Guard could not ask the owner through LumoAuth (status.json; no request is made here). */
+function lastApprovalProblem(config: GuardConfig, report: Record<string, any> | null): string {
+  const p = report?.agentId === config.agentId ? report?.lastApprovalProblem : null;
+  if (!p || typeof p !== 'object' || typeof p.text !== 'string' || !p.text) return '';
+  const code = typeof p.code === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(p.code) ? p.code : 'error';
+  const at = typeof p.at === 'string' ? p.at.slice(0, 40) : 'an unknown time';
+  const text = p.text.slice(0, 400);
+  return `Last problem, at ${at}: LumoAuth could not ask the owner (${code}): ${/[.!?]$/.test(text) ? text : `${text}.`}`;
 }
 
 function checkHookTimeout(o: DoctorOptions, config: GuardConfig | null): DoctorCheck {
@@ -440,7 +466,7 @@ export async function runDoctor(o: DoctorOptions): Promise<DoctorCheck[]> {
   return [
     checkSetup(o, loaded),
     await checkConnectivity(o, config),
-    checkApprovals(config),
+    checkApprovals(config, o.home.readStatusReport()),
     checkHookTimeout(o, config),
     checkPlaintext(o),
     checkPermissions(o),

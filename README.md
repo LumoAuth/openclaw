@@ -41,10 +41,10 @@ You keep the rules in LumoAuth, not in the conversation, so a prompt injection c
 ## Why use it
 
 - **Rules that you control.** You grant the agent capabilities such as `files:write`, `shell:exec` or `mcp:github:read:*`. A change in LumoAuth reaches the agent within a minute.
-- **Approvals where you are.** A call that needs your approval goes to the LumoAuth app on your phone, to Slack or Discord, or to OpenClaw's own approval prompt.
+- **Approvals where you are.** A call that needs your approval goes to your approvals inbox in LumoAuth, to the LumoAuth app on your phone, to Slack or Discord, or to OpenClaw's own approval prompt.
 - **Protected, whatever you grant.** The agent can never read the Guard's key, change OpenClaw's settings or open your credential stores.
 - **Extra care after untrusted input.** After the agent reads a web page or an e-mail, actions that send data out need your approval.
-- **A record of every decision.** Each decision becomes an entry in LumoAuth's audit log. The entry holds a digest of the arguments, not their values.
+- **A record of every decision, if you want one.** When you turn on receipts in setup, each decision becomes an entry in LumoAuth's audit log. The entry holds a digest of the arguments, not their values.
 - **Fails closed.** Every tool call is blocked until setup finishes. Calls are also blocked when LumoAuth cannot confirm the agent's permissions for longer than 5 minutes.
 
 ## Quick start
@@ -75,6 +75,8 @@ openclaw lumoauth setup
 
 Setup asks for the address of your LumoAuth dashboard, for example `https://app.lumoauth.dev/orgs/acme/portal`.
 It lists OpenClaw's tools and your MCP servers, and asks which [preset](#presets) to start from.
+It also asks whether to send LumoAuth a receipt for each decision, and the number of model tokens that the agent uses.
+Both answers default to no. See [What it sends to LumoAuth](#what-it-sends-to-lumoauth).
 Then it creates a key for the agent and prints a link:
 
 ```text
@@ -101,9 +103,13 @@ The page lists the capabilities that the Guard asks for. The ones of your preset
 Setup then continues on its own. It saves its settings, turns the plugin on, runs a self-test and lists what the agent may do without asking:
 
 ```text
+✓ Saved /home/you/.lumoauth/guard/openclaw/config.json
+  Receipts: off. Token counts: off. To change them, set `receipts` or `reportUsage` in config.json.
+✓ OpenClaw: plugin enabled, hook timeout 180 s for LumoAuth approvals
+
 Self-test
   ✓ Token (private_key_jwt + DPoP) and capability snapshot: agent active
-  ✓ Audit receipt delivered (tool lumoauth.selftest)
+  - Audit receipt: skipped (receipts are off)
 
 Granted without asking (19)
   • files:read Read files
@@ -144,6 +150,7 @@ openclaw lumoauth setup --url https://app.lumoauth.dev/orgs/acme/portal --preset
 
 A script cannot answer the two install questions, so it needs `--force` and `--accept-capabilities`.
 You still approve the agent in LumoAuth: setup prints the link and waits for you.
+With `--yes`, setup sends no receipts and no token counts. Add `--receipts` or `--report-usage` to send them.
 
 </details>
 
@@ -159,7 +166,7 @@ You still approve the agent in LumoAuth: setup prints the link and waits for you
 | **Memory and skills** | While the session holds untrusted input, writing standing instructions needs approval. Creating or changing a skill always needs approval. File tools may read the skills in OpenClaw's state directory, but never change them. |
 | **Identity** | The agent signs in to LumoAuth with its own key pair (`private_key_jwt`) and sender-constrained tokens (DPoP). There is no shared secret. |
 | **Stop switch** | Suspend or delete the agent in LumoAuth, and every tool call stops within a minute. On the machine, `openclaw lumoauth lock` stops them at once. |
-| **Audit** | Every decision becomes an entry in LumoAuth's audit log. The entry holds a SHA-256 digest of the arguments, never their values. An approval request through LumoAuth is different: it shows the arguments, with secrets hidden (see [What a request shows](#what-a-request-shows)). |
+| **Audit** | When receipts are on, every decision becomes an entry in LumoAuth's audit log. The entry holds a SHA-256 digest of the arguments, never their values. An approval request through LumoAuth is different: it shows the arguments, with secrets hidden (see [What a request shows](#what-a-request-shows)). |
 | **OpenClaw's own settings** | `openclaw lumoauth doctor` checks the sandbox, who may message the agent, an exposed gateway, file permissions and plaintext secrets, and says what to change. |
 
 ## How a call is checked
@@ -206,20 +213,36 @@ When a call needs approval, the Guard asks a person. The `approvals` setting cho
 
 | Setting | Where you approve |
 |---|---|
-| `auto` (default) | Through LumoAuth, when the agent may act on your behalf. Otherwise, or when LumoAuth cannot reach you, in OpenClaw. |
+| `auto` (default) | Through LumoAuth first. In OpenClaw when LumoAuth reaches no app and no approval channel of the owner, or cannot ask the owner. |
 | `lumoauth` | Only through LumoAuth. |
 | `host` | In OpenClaw: the Control UI and chat channels that support approvals. |
 | `off` | Nowhere: every call that needs approval is blocked. |
 
-### On your phone, in Slack or in Discord
+### Through LumoAuth
 
-LumoAuth sends each request to the LumoAuth app on the owner's phone and to your organization's Slack and Discord approval channels.
+LumoAuth asks the agent's owner. At first that is the person who approved the agent in setup.
+Each request appears in the owner's approvals inbox in LumoAuth.
+LumoAuth also sends it to the LumoAuth app on the owner's phone when the app is installed, and to your organization's Slack and Discord approval channels when they are set up.
 Only the agent's owner can answer, and the first answer counts.
-While a call waits, `openclaw lumoauth status` says where you can answer it.
+While a call waits, `openclaw lumoauth status` says where you can answer it. It also shows the address of the page where the owner answers after signing in.
 
-LumoAuth approvals need the agent's **Can act on behalf of users** switch in LumoAuth.
-This switch and the approval channels are part of the Agent Governance add-on.
-Set up the channels in LumoAuth under **Integrations → Approval channels**.
+Approval through the inbox and the app is available on every LumoAuth plan, and the agent needs no extra switch.
+Slack and Discord approval channels are part of the Agent Governance add-on. Set them up in LumoAuth under **Integrations → Approval channels**.
+Each request counts as one of the approval requests that your plan includes each month. A paid plan has no monthly limit.
+
+The inbox sends no notification, so a request that reached only the inbox waits until the owner opens it.
+The two settings treat such a request differently:
+
+- With `lumoauth`, the Guard waits for the answer. The log and `status` show the page where the owner answers.
+- With `auto`, the Guard asks in OpenClaw for that call at once. For the next hour it asks in OpenClaw and sends no new request to LumoAuth. After the hour it sends a request to LumoAuth again.
+
+When LumoAuth cannot ask the owner, the Guard gives the reason. With `lumoauth` the call is blocked, and with `auto` the Guard asks in OpenClaw. `status` and `doctor` show the last reason.
+
+An approval through LumoAuth holds for one exact call, once.
+The Guard copies the call before it asks, and the request carries a SHA-256 digest of the tool name and the arguments.
+After you approve, the Guard asks LumoAuth to release the approval for that digest. The tool runs only after LumoAuth confirms it.
+The tool then runs with the copy, so it gets the arguments that you saw.
+If the call changed while you answered, or LumoAuth does not release the approval, the call is blocked and the model gets the reason.
 
 ### In OpenClaw
 
@@ -235,7 +258,7 @@ You can answer **Allow once**, **Allow always** or **Deny**.
 Every request shows the tool, the reason, the capability, the risk and up to five arguments.
 Secret values are hidden: arguments named like passwords, tokens, keys or cookies, the same names inside nested values, and secrets inside a value, such as a `Bearer` token, a password in a URL or `API_KEY=…` in a command.
 
-An approval in OpenClaw stays on your machine. An approval request in the LumoAuth app, Slack or Discord goes through LumoAuth and carries the same text. To keep argument values out of those requests, set `approvalDetails` to `none`. They then show only the tool, the reason, the capability and the risk.
+An approval in OpenClaw stays on your machine. An approval request in the LumoAuth inbox, the LumoAuth app, Slack or Discord goes through LumoAuth and carries the same text. To keep argument values out of those requests, set `approvalDetails` to `none`. They then show only the tool, the reason, the capability and the risk.
 
 ```text
 Allow send_email on gmail?
@@ -246,6 +269,54 @@ body: Hi Alex, here are the numbers that you asked for.
 subject: Q3 report
 to: alex@example.com
 ```
+
+## What it sends to LumoAuth
+
+The Guard talks only to the LumoAuth organization that you named in setup.
+There is no other telemetry.
+
+| What | When |
+|---|---|
+| The enrollment request: the agent's name, the host name of this machine, the agent's public key, the capability checklist, the number of tools and the names of your MCP servers | Once, in setup. |
+| A token request, signed with the agent's key | When the agent's token runs out. |
+| A request for the agent's capabilities | Every minute. |
+| An approval request: the tool, the reason, the capability, the risk, up to five argument lines and a SHA-256 digest of the exact call | When a call needs approval and `approvals` is `auto` or `lumoauth`. With `auto`, no request is sent during the hour after a request reached only the inbox. The person needs these to decide. Secret values are hidden. With `approvalDetails: none`, the argument lines are left out. The digest is always sent, and it does not reveal the arguments. |
+| A request to use an approval: the digest of the call | Once, after a person approved a call through LumoAuth and before the tool runs. |
+| A receipt: the tool, the decision, how the call ended and a SHA-256 digest of the arguments, never their values | For each decision, only if you said yes in setup (`receipts`). |
+| The number of model tokens that the agent used | Once a minute, only if you said yes in setup (`reportUsage`) and OpenClaw gives the plugin the numbers. LumoAuth needs it for the token budgets that you set for the agent. |
+| The capability that a call needs, with the tool's name and its MCP server | For each call, only with `decisionMode: server`, which you set yourself. LumoAuth's Ask API decides and records the answer. |
+
+### Receipts and token counts
+
+Receipts and token counts are off until you turn them on. Setup asks about both, and the default answer is no.
+To change an answer later, set `receipts` or `reportUsage` to `true` or `false` in `config.json`.
+The Guard reads the file again when it changes, and the agent cannot change it.
+
+While receipts are off, the Guard sends no receipt and keeps none. It also deletes the receipts that an earlier run saved in `receipts-queue.jsonl`.
+Decisions, approvals and the rules for untrusted input work the same with receipts on or off.
+`openclaw lumoauth status` still shows the latest decisions, which stay on your machine.
+
+Token counts need one more switch. OpenClaw gives a plugin the model's token numbers only when you allow it:
+
+```sh
+openclaw config set plugins.entries.lumoauth.hooks.allowConversationAccess true
+openclaw gateway restart
+```
+
+Setup does not turn this switch on for you. When token counts are on and the switch is off, setup and `status` print the command.
+
+### After an upgrade from 0.1.3 or earlier
+
+Setup of 0.1.0 to 0.1.3 wrote `"receipts": true` into `config.json`. A Guard that you set up with one of them keeps sending receipts. Set `receipts` to `false` to stop them.
+
+A `config.json` without a `receipts` key sent receipts in those versions. It now sends none.
+To send them again, add `"receipts": true` to `config.json`. You can also run `openclaw lumoauth setup --force --receipts`, which enrolls a new agent.
+
+Token counts stop after the upgrade, because no earlier setup wrote `reportUsage`. To keep sending them, add `"reportUsage": true` to `config.json`.
+
+With `approvals` set to `auto`, the Guard now asks through LumoAuth first for every agent, so approval requests go to LumoAuth.
+To keep approvals on your machine, set `approvals` to `host` in `config.json`.
+Run `openclaw lumoauth doctor` after the upgrade. It prints the command that sets the hook timeout for LumoAuth approvals when the timeout is too short.
 
 ## Everyday commands
 
@@ -268,7 +339,7 @@ Unlocking works only in a terminal.
 
 | Command | Options |
 |---|---|
-| `setup` | `--url <dashboard address>`, or `--region us\|eu` with `--org <organization>` · `--preset observer\|assistant\|builder` · `--approvals auto\|lumoauth\|host\|off` · `--name <agent name>` · `--yes` asks no questions · `--force` enrolls a new agent even when one is set up |
+| `setup` | `--url <dashboard address>`, or `--region us\|eu` with `--org <organization>` · `--preset observer\|assistant\|builder` · `--approvals auto\|lumoauth\|host\|off` · `--receipts` / `--no-receipts` · `--report-usage` / `--no-report-usage` (both default to no) · `--name <agent name>` · `--yes` asks no questions · `--force` enrolls a new agent even when one is set up |
 | `status` | `--json` prints JSON · `--offline` skips LumoAuth |
 | `doctor` | `--json` prints JSON · `--offline` skips LumoAuth. It changes nothing. |
 | `lock [reason]` | The reason appears in `status`. |
@@ -298,7 +369,7 @@ The directory is readable only by your user (mode `0700`, files `0600`), and the
 | `agent-key.pem` | The agent's private key (EC P-256). |
 | `lock` | Present while the lock is on. |
 | `status.json` | The last report of the running OpenClaw process, for `status`. |
-| `receipts-queue.jsonl` | Audit receipts that were not delivered before OpenClaw exited. They are sent on the next start. |
+| `receipts-queue.jsonl` | Audit receipts that were not delivered before OpenClaw exited. They are sent on the next start. The file exists only while receipts are on. |
 
 </details>
 
@@ -317,7 +388,8 @@ The directory is readable only by your user (mode `0700`, files `0600`), and the
 | `taint.escalate` | `["external"]` | Risks that need approval after untrusted input. Add `egress` to make `web_fetch` ask after untrusted input even when the session has read no private data. The strict choice is `["external", "execute", "egress"]`. |
 | `refreshSeconds` | `60` | How often the Guard reloads the agent's capabilities (30 to 600). |
 | `offlineGraceSeconds` | `300` | How long the last capabilities stay valid while LumoAuth cannot be reached (0 to 3600). |
-| `receipts` | `true` | Send an audit receipt for each decision. |
+| `receipts` | `false` | Whether a receipt for each decision is sent to LumoAuth's audit log. Setup asks. |
+| `reportUsage` | `false` | Whether the number of model tokens that the agent uses is sent to LumoAuth, once a minute. LumoAuth counts them against the token budgets that you can set for the agent. Setup asks. OpenClaw must allow it too: see [Receipts and token counts](#receipts-and-token-counts). |
 | `rememberApprovals` | `true` | Offer and honour **Allow always** for capabilities that are not granted, for the session. |
 | `approvalDetails` | `"arguments"` | What an approval request through LumoAuth shows. `"none"` leaves out the argument values. Approvals in OpenClaw always show them. |
 | `extraProtectedPaths` | `[]` | More paths that the agent may never read or write. |
@@ -345,7 +417,13 @@ The Guard is strong, but it is not a sandbox. Please read these limits.
 | Every call is blocked with "LumoAuth Guard is not set up" | Run `openclaw lumoauth setup`. If you ran `reset`, run setup again. |
 | "LumoAuth cannot confirm this agent's permissions" | Run `openclaw lumoauth status`. It shows whether LumoAuth can be reached and whether it still accepts the agent's key. If the agent or its key was deleted in LumoAuth, run `openclaw lumoauth reset --yes` and then `setup`. |
 | A TLS error, when LumoAuth uses a private certificate | Start OpenClaw with `NODE_EXTRA_CA_CERTS=/path/to/ca.pem`, or with Node's `--use-system-ca`. The Guard has no switch to turn off certificate checks. |
-| An approval in the LumoAuth app times out | OpenClaw ends a hook after its timeout. Setup sets `plugins.entries.lumoauth.hooks.timeouts.before_tool_call` to `180000` when LumoAuth approvals are on. `doctor` checks it. |
+| LumoAuth's audit log shows no tool calls of the agent | Receipts are off unless you said yes in setup. `openclaw lumoauth status` shows the setting in its `Reporting` row. To send receipts, set `receipts` to `true` in `config.json`. |
+| An approval through LumoAuth times out | OpenClaw ends a hook after its timeout. Setup sets `plugins.entries.lumoauth.hooks.timeouts.before_tool_call` to `180000` when `approvals` is `auto` or `lumoauth`. `doctor` checks it and prints the command. |
+| "LumoAuth cannot ask the owner", or `status` shows "LumoAuth could not ask the owner" | The line gives the reason. The agent has no owner, or the owner's account cannot answer: set an owner on the agent's page in LumoAuth. Your organization used this month's approval requests: approve in OpenClaw with `approvals` set to `auto` or `host`. Too many requests of the agent wait for an answer: answer them, or wait until they end. A limit rule of your organization does not allow the action: change the rule in LumoAuth. |
+| With `auto`, the Guard asks in OpenClaw and not through LumoAuth | LumoAuth reached no app and no approval channel of the owner. Install the LumoAuth app or set up an approval channel. You can also set `approvals` to `lumoauth` and answer in the approvals inbox. |
+| A call is blocked after you approved it, with "LumoAuth did not release the approval" | The message ends with the reason in parentheses. `grant_used` means that the approval was used before, and `grant_not_active` means that more than 10 minutes passed after your answer. `call_mismatch` means that the approval is for a different call. Let the agent make the call again, and answer the new request. |
+| "This LumoAuth deployment cannot bind an approval to one call" | The Guard blocks every call that needs a LumoAuth approval, because LumoAuth cannot release an approval for one exact call. `status` and `doctor` show the same line. To approve in OpenClaw, set `approvals` to `host` in `config.json`. With `auto`, the Guard asks in OpenClaw until OpenClaw restarts. |
+| A call is blocked with "the arguments have no canonical form" | A LumoAuth approval needs arguments that are plain JSON. Grant the capability in LumoAuth, or approve such calls in OpenClaw with `approvals` set to `host`. |
 | "Plugin approval unavailable" in a script or cron job | These runs have no one to answer. Grant the capability in LumoAuth, or run the task from a chat or the Control UI. |
 | OpenClaw cannot verify where the plugin came from | OpenClaw shows this for plugins that are not installed from ClawHub. Install from npm with `npm:@lumoauth/openclaw`. To load only the plugins that you chose, list them in `plugins.allow`. |
 

@@ -188,6 +188,26 @@ describe('config.json', () => {
     assert.equal(config?.approvals, 'auto');
     assert.deepEqual(issues, []);
   });
+  test('reporting is opt-in: receipts and reportUsage default to false (SPEC §3.1)', () => {
+    const { config, issues } = parseConfig(base);
+    assert.equal(config?.receipts, false);
+    assert.equal(config?.reportUsage, false);
+    assert.deepEqual(issues, []);
+    const on = parseConfig({ ...base, receipts: true, reportUsage: true });
+    assert.equal(on.config?.receipts, true);
+    assert.equal(on.config?.reportUsage, true);
+    assert.deepEqual(on.issues, []);
+  });
+  test('a receipts or reportUsage value that is not a boolean means off, and is reported', () => {
+    for (const bad of ['true', 'yes', 1, null, {}]) {
+      const { config, issues } = parseConfig({ ...base, receipts: bad, reportUsage: bad });
+      assert.equal(config?.receipts, false, `receipts: ${JSON.stringify(bad)}`);
+      assert.equal(config?.reportUsage, false, `reportUsage: ${JSON.stringify(bad)}`);
+      assert.equal(issues.length, 2);
+      assert.match(issues[0]!, /^receipts: .* is not valid; using false$/);
+      assert.match(issues[1]!, /^reportUsage: .* is not valid; using false$/);
+    }
+  });
   test('out-of-range values fall back to the default and are reported; unknown keys are ignored', () => {
     const { config, issues } = parseConfig({ ...base, refreshSeconds: 5, offlineGraceSeconds: 99999, approvals: 'maybe', taint: { escalate: ['bogus'] }, futureKey: 1 });
     assert.equal(config?.refreshSeconds, 60);

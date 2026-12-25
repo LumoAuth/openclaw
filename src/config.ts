@@ -19,7 +19,10 @@ export interface GuardConfig extends DecisionConfig {
   taint: { enabled: boolean; windowSeconds: number; escalate: string[] };
   refreshSeconds: number;
   offlineGraceSeconds: number;
+  /** SPEC §3.1: a receipt for each decision is sent to LumoAuth (§7.4) only when the owner said yes. */
   receipts: boolean;
+  /** SPEC §3.1: the number of model tokens is sent to LumoAuth (§7.6) only when the owner said yes. */
+  reportUsage: boolean;
   rememberApprovals: boolean;
   /** SPEC §3.1: what a LumoAuth approval request carries. */
   approvalDetails: 'arguments' | 'none';
@@ -40,7 +43,9 @@ export const DEFAULTS = {
   taint: { enabled: true, windowSeconds: 1800, escalate: ['external'] },
   refreshSeconds: 60,
   offlineGraceSeconds: 300,
-  receipts: true,
+  // Reporting is opt-in (SPEC §3.1): receipts and token usage are sent only when the owner said yes.
+  receipts: false,
+  reportUsage: false,
   rememberApprovals: true,
   approvalDetails: 'arguments' as const,
 };
@@ -141,6 +146,7 @@ export function parseConfig(raw: unknown): LoadedConfig {
     refreshSeconds: pick('refreshSeconds', intIn(30, 600), DEFAULTS.refreshSeconds),
     offlineGraceSeconds: pick('offlineGraceSeconds', intIn(0, 3600), DEFAULTS.offlineGraceSeconds),
     receipts: pick('receipts', bool, DEFAULTS.receipts),
+    reportUsage: pick('reportUsage', bool, DEFAULTS.reportUsage),
     rememberApprovals: pick('rememberApprovals', bool, DEFAULTS.rememberApprovals),
     approvalDetails: pick('approvalDetails', oneOf(['arguments', 'none']), DEFAULTS.approvalDetails),
     extraProtectedPaths: pick('extraProtectedPaths', pathList, [] as string[]),

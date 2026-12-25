@@ -51,7 +51,9 @@ export function setUpGuard(
     taint: { enabled: true, windowSeconds: 1800, escalate: ['external'] },
     refreshSeconds: 60,
     offlineGraceSeconds: 300,
+    // Reporting is opt-in (SPEC §3.1). Most tests check receipts, so this fixture turns them on.
     receipts: true,
+    reportUsage: false,
     rememberApprovals: true,
     approvalDetails: 'arguments',
     extraProtectedPaths: [],
