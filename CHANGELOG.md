@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.0.0 — 2026-12-26
+
 - **Security:** protected files are recognised in more forms of a path. The Guard now checks each path in every
   form in which OpenClaw or a program can open it. This covers links, `file:` addresses, `~name`, a leading `@`,
   the links in `/proc`, wildcards and Windows paths. It also reads the names inside nested arguments. Update the
