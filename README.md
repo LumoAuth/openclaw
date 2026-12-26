@@ -160,8 +160,8 @@ With `--yes`, setup sends no receipts and no token counts. Add `--receipts` or `
 |---|---|
 | **Every tool call** | Checks built-in tools, MCP tools and plugin tools before they run. Each call is allowed, sent to you for approval, or blocked. |
 | **Its own integrity** | The agent cannot read the Guard's key, change OpenClaw's or the Guard's settings, install or remove plugins, or run `openclaw plugins`, `openclaw config` or `openclaw lumoauth`. No setting, capability or approval removes these rules. |
-| **Secrets on disk** | SSH keys, cloud credentials (`~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`), package registry tokens, browser profiles and OpenClaw's credential store are blocked. `.env` files, `*.pem` and `*.key` files need your approval. The same rules apply to paths that MCP and plugin tools receive, such as a filesystem MCP server. |
-| **Persistence** | Writing to shell start-up files (`~/.bashrc`, `~/.zshrc`), autostart entries, systemd user units and LaunchAgents needs your approval. So do crontab edits and `at` jobs. |
+| **Secrets on disk** | SSH keys, cloud credentials (`~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`), package registry tokens, browser profiles and OpenClaw's credential store are blocked. `.env` files, `*.pem` and `*.key` files need your approval. The same rules apply to paths that MCP and plugin tools receive, such as a filesystem MCP server. A search, copy or deletion of a folder that holds one of these stores, such as your home directory, needs your approval. |
+| **Persistence** | Writing to shell start-up files (`~/.bashrc`, `~/.zshrc`), autostart entries, systemd user units and LaunchAgents needs your approval. So does writing to files from which a coding agent, an editor or Git runs code later, such as `.claude/settings.json`, `.mcp.json`, `.vscode/tasks.json` and Git hooks. Crontab edits and `at` jobs need approval too. |
 | **Untrusted input** | Some tools bring in text that other people wrote: web pages, search results, PDFs, images and messages. After such a tool runs, actions that send data out need your approval for 30 minutes, even when they are granted. `web_fetch` counts as sending data out when the session has also read your files, memory or other private data, because a web address can carry that data. Browsing alone never asks. |
 | **Memory and skills** | While the session holds untrusted input, writing standing instructions needs approval. Creating or changing a skill always needs approval. File tools may read the skills in OpenClaw's state directory, but never change them. |
 | **Identity** | The agent signs in to LumoAuth with its own key pair (`private_key_jwt`) and sender-constrained tokens (DPoP). There is no shared secret. |
@@ -255,8 +255,10 @@ You can answer **Allow once**, **Allow always** or **Deny**.
 
 ### What a request shows
 
-Every request shows the tool, the reason, the capability, the risk and up to five arguments.
+Every request shows the tool, the reason, the capability, the risk and at most five lines about the arguments.
+When a call has more arguments, the request shows the most important ones, and the last line says how many are not shown.
 Secret values are hidden: arguments named like passwords, tokens, keys or cookies, the same names inside nested values, and secrets inside a value, such as a `Bearer` token, a password in a URL or `API_KEY=…` in a command.
+A value that a shell would run, such as `$(…)`, is always shown. An argument named `key` shows its first 16 characters.
 
 An approval in OpenClaw stays on your machine. An approval request in the LumoAuth inbox, the LumoAuth app, Slack or Discord goes through LumoAuth and carries the same text. To keep argument values out of those requests, set `approvalDetails` to `none`. They then show only the tool, the reason, the capability and the risk.
 
@@ -407,6 +409,9 @@ The Guard is strong, but it is not a sandbox. Please read these limits.
 - **It runs inside OpenClaw's process.** An agent that may run shell commands or code runs them as your user. The Guard scans each command for protected paths and dangerous patterns, but a scan is a tripwire, not a sandbox. Combine the Guard with OpenClaw's sandbox (`agents.defaults.sandbox.mode`), which `doctor` recommends.
 - **Only the tool hook is checked.** The Guard checks the calls that OpenClaw sends through its tool hook. In OpenClaw 2026.11.5 no other path is known.
 - **MCP risk comes from tool names.** A malicious MCP server can give a tool a harmless name. Its calls still follow the rules for untrusted input and approvals.
+- **A search inside a folder does not find `.env` files.** The Guard asks before a search of your home directory, but not before a search of a project that holds a `.env` file. Add such a file or folder to `extraProtectedPaths`.
+- **An approval in OpenClaw is final.** OpenClaw runs the call as soon as you allow it. After an approval through LumoAuth, the Guard checks the call once more, so a lock or a suspended agent still stops it.
+- **Windows is tested with paths only.** The rules for Windows paths are tested on Linux, and not on a Windows machine.
 - **Some state is kept in memory.** Taint and **Allow always** end when OpenClaw restarts.
 - **Other plugins run first.** Plugins that run before the Guard can change a call's arguments. The Guard runs last, so it checks the arguments that the tool really gets. A plugin that blocks a call ends the check before the Guard runs.
 

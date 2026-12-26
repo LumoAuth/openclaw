@@ -1,7 +1,7 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
-import type { GuardEnv } from '../core/paths.ts';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { resolvePath, toSlashes, type GuardEnv } from '../core/paths.ts';
 import type { OpenClawConfigLike } from './openclaw-types.ts';
 
 /** Where OpenClaw keeps things (src/config/state-dir.ts, src/agents/workspace-default-path.ts). */
@@ -66,6 +66,29 @@ export function configuredWorkspaces(paths: HostPaths, config?: OpenClawConfigLi
   return out;
 }
 
+/**
+ * The folder that the tools of one agent start in when the session names none
+ * (agents.list[id].cwd, else agents.defaults.cwd).
+ */
+export function runCwdForAgent(config: OpenClawConfigLike | undefined, agentId: string | undefined): string | undefined {
+  const list = Array.isArray(config?.agents?.list) ? config.agents.list : [];
+  const own = agentId ? list.find((a: any) => a?.id === agentId)?.cwd : undefined;
+  for (const cwd of [own, config?.agents?.defaults?.cwd]) if (typeof cwd === 'string' && cwd.trim() !== '') return cwd.trim();
+  return undefined;
+}
+
+/**
+ * The same machine for a session that works in `cwd`: relative paths count from there and from the
+ * workspace. A worktree that OpenClaw made for the session is one more workspace.
+ */
+function inSessionDir(env: GuardEnv, cwd: string | undefined): GuardEnv {
+  if (!cwd) return env;
+  const dir = resolvePath(cwd, process.cwd(), { home: env.home, platform: env.platform });
+  if (dir === toSlashes(env.workspace)) return env;
+  const worktree = dir.startsWith(`${toSlashes(env.stateDir)}/worktrees/`);
+  return { ...env, workspace: dir, cwd: dir, otherDirs: [env.workspace], workspaces: worktree ? [...env.workspaces, dir, deepRealpath(dir) ?? dir] : env.workspaces };
+}
+
 /** The workspace of one agent (agents.list[id].workspace), else the default. */
 export function workspaceForAgent(paths: HostPaths, config: OpenClawConfigLike | undefined, agentId: string | undefined): string {
   if (agentId && Array.isArray(config?.agents?.list)) {
@@ -76,36 +99,65 @@ export function workspaceForAgent(paths: HostPaths, config: OpenClawConfigLike |
   return paths.workspace;
 }
 
+/** realpath of the deepest existing ancestor plus the rest of the path. */
+function deepestRealpath(p: string): string | undefined {
+  let current = p;
+  const rest: string[] = [];
+  for (let i = 0; i < 256; i++) {
+    try {
+      return join(realpathSync.native(current), ...rest);
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return undefined;
+      rest.unshift(basename(current));
+      current = parent;
+    }
+  }
+  return undefined;
+}
+
 /**
- * Symlink resolution for the rules: realpath of the deepest existing
- * ancestor plus the rest of the path, so a symlinked parent directory is
- * followed even when the file itself does not exist yet.
+ * Symlink resolution for the rules, part by part as the system does it: `..`
+ * goes up from where a link leads, and a link whose target does not exist
+ * yet is followed too. What does not exist is appended as written.
  */
 export function deepRealpath(p: string): string | undefined {
   if (!isAbsolute(p)) return undefined;
-  let current = p;
-  const rest: string[] = [];
-  for (let i = 0; i < 64; i++) {
-    if (existsSync(current)) {
-      try {
-        const real = realpathSync.native(current);
-        return rest.length ? join(real, ...rest.reverse()) : real;
-      } catch {
-        return undefined;
-      }
+  if (process.platform === 'win32') return deepestRealpath(p);
+  let links = 0;
+  let current = '/';
+  const rest = p.split('/');
+  while (rest.length > 0) {
+    const part = rest.shift()!;
+    if (part === '' || part === '.') continue;
+    if (part === '..') {
+      current = dirname(current);
+      continue;
     }
-    const parent = dirname(current);
-    if (parent === current) return undefined;
-    rest.push(current.slice(parent.length).replace(new RegExp(`^\\${sep}+`), ''));
-    current = parent;
+    const candidate = join(current, part);
+    let target: string | undefined;
+    try {
+      if (lstatSync(candidate).isSymbolicLink()) target = readlinkSync(candidate);
+    } catch {
+      return join(candidate, ...rest);
+    }
+    if (target === undefined) {
+      current = candidate;
+      continue;
+    }
+    if (++links > 40) return join(candidate, ...rest);
+    if (isAbsolute(target)) current = '/';
+    rest.unshift(...target.split('/'));
   }
-  return undefined;
+  return current;
 }
 
 export function buildGuardEnv(opts: {
   paths: HostPaths;
   config?: OpenClawConfigLike | undefined;
   agentId?: string | undefined;
+  /** The folder that the session works in, when it is not the workspace. */
+  sessionCwd?: string | undefined;
   guardHome: string;
   pluginDir?: string | undefined;
   extraProtectedPaths?: string[];
@@ -113,7 +165,7 @@ export function buildGuardEnv(opts: {
   platform?: string;
 }): GuardEnv {
   const workspace = workspaceForAgent(opts.paths, opts.config, opts.agentId);
-  return {
+  const env: GuardEnv = {
     home: opts.paths.home,
     stateDir: opts.paths.stateDir,
     configPathFromEnv: opts.paths.configPathFromEnv,
@@ -131,4 +183,5 @@ export function buildGuardEnv(opts: {
       lumoauthRoot: deepRealpath(join(opts.paths.home, '.lumoauth')),
     },
   };
+  return inSessionDir(env, opts.sessionCwd);
 }

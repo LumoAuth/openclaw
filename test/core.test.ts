@@ -221,3 +221,21 @@ describe('config.json', () => {
     assert.match(String(parseConfig({ ...base, baseUrl: 'http://app.lumoauth.dev' }).error), /https/);
   });
 });
+
+describe('long arguments', () => {
+  test('hiding secrets in a long value does not take long', () => {
+    const started = performance.now();
+    for (const value of ['key'.repeat(30000), `token${' '.repeat(90000)}`, '--key-'.repeat(15000)]) {
+      approvalText({ classification: { tool: 'x', capability: 'tool:x', risk: 'read' }, args: { text: value }, why: 'x' });
+    }
+    assert.ok(performance.now() - started < 5000);
+  });
+
+  test('many paths are all checked in a short time', () => {
+    const started = performance.now();
+    const paths = Array.from({ length: 15000 }, (_, i) => `/a/b${i}/c`);
+    assert.equal(rule('acme__summarize', { paths }).rule, null);
+    assert.equal(rule('acme__summarize', { paths: [...paths, '/home/ada/.ssh/config'] }).rule, 'deny');
+    assert.ok(performance.now() - started < 10000);
+  });
+});

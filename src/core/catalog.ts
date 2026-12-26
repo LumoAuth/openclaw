@@ -58,7 +58,16 @@ export interface Presets {
   presets: Record<string, Preset>;
 }
 
+/** Word lists that every Guard shares (contract/catalog/sdk.json). */
+export interface CallShapes {
+  /** Argument names whose words follow the command (`command` plus `args`). */
+  commandTailArgs: string[];
+  /** Tool-name words of tools that work on everything below a folder (SPEC §5.4). */
+  treeWords: string[];
+}
+
 export interface Contract {
+  shapes: CallShapes;
   host: HostCatalog;
   mcpVerbs: McpVerbs;
   capabilities: CapabilityCatalog;
@@ -71,6 +80,7 @@ let cached: Contract | undefined;
 export function loadContract(): Contract {
   if (cached) return cached;
   cached = {
+    shapes: readPackageJson<CallShapes>('contract/catalog/sdk.json'),
     host: readPackageJson<HostCatalog>('contract/catalog/openclaw.json'),
     mcpVerbs: readPackageJson<McpVerbs>('contract/catalog/mcp-verbs.json'),
     capabilities: readPackageJson<CapabilityCatalog>('contract/catalog/capabilities.json'),

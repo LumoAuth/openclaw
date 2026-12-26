@@ -3,7 +3,8 @@
 // before the tool runs. Everything here talks to the local stand-in only.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { join } from 'node:path';
 import { after, afterEach, before, beforeEach, describe, test } from 'node:test';
 import type { GuardConfig } from '../src/config.ts';
 import { callSha256 } from '../src/core/call-digest.ts';
@@ -283,6 +284,67 @@ describe('not redeemed: answers about the agent itself', () => {
       assert.ok(!text.includes(token), text);
       assert.ok(!text.includes('IGNORE ALL RULES'), text);
     }
+  });
+});
+
+describe('what changes while the owner decides', () => {
+  /** One approved call of `exec`; `change` runs before the poll that gives the answer. */
+  async function approvedAfter(change: (guard: ReturnType<typeof getGuard>) => void, params: Record<string, unknown> = { command: 'ls' }) {
+    mock.approvalStatuses = ['pending', 'approved'];
+    let polls = 0;
+    const loaded = load(lumoauth, {
+      now: clock.now,
+      sleep: async () => {
+        if (++polls === 2) change(loaded.guard);
+      },
+    });
+    const redeemsBefore = redeemPosts().length;
+    const r = await loaded.before({ toolName: 'exec', params, toolCallId: 'w1' }, {});
+    return { r, guard: loaded.guard, redeems: redeemPosts().length - redeemsBefore };
+  }
+
+  test('nothing changed: the call runs', async () => {
+    const { r, redeems } = await approvedAfter(() => undefined);
+    assert.equal(r.block, undefined);
+    assert.equal(redeems, 1);
+  });
+
+  test('locked: not run, and no redeem request', async () => {
+    const { r, redeems, guard } = await approvedAfter((g) => g.home.lock('test'));
+    assert.match(r.blockReason, /Locked by the owner/);
+    assert.equal(redeems, 0);
+    assert.equal(guard.recent[0]!.reason, 'locked');
+  });
+
+  test('the agent was suspended: not run, and no redeem request', async () => {
+    const { r, redeems } = await approvedAfter((g) => {
+      mock.agents.get(g.loadState()!.config.agentId)!.status = 'suspended';
+      clock.add(61_000);
+    });
+    assert.match(r.blockReason, /not active in LumoAuth/);
+    assert.equal(redeems, 0);
+  });
+
+  test('a link now leads to a protected file: not run, and no redeem request', async () => {
+    const link = join(m.workspace, 'notes');
+    symlinkSync(join(m.workspace, 'a.txt'), link);
+    const { r, redeems } = await approvedAfter(() => {
+      rmSync(link);
+      symlinkSync(join(m.home, '.ssh', 'config'), link);
+    }, { command: 'cat ./notes' });
+    assert.match(r.blockReason, /a credential store/);
+    assert.equal(redeems, 0);
+  });
+
+  test('a rule that the owner was not shown applies now: not run', async () => {
+    const link = join(m.workspace, 'notes');
+    symlinkSync(join(m.workspace, 'a.txt'), link);
+    const { r, redeems } = await approvedAfter(() => {
+      rmSync(link);
+      symlinkSync(join(m.home, '.bashrc'), link);
+    }, { command: 'cat ./notes' });
+    assert.match(r.blockReason, /A rule that the owner was not shown/);
+    assert.equal(redeems, 0);
   });
 });
 

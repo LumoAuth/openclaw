@@ -49,6 +49,15 @@ function hostStateDir(api: OpenClawPluginApiLike): string | undefined {
   return safe(() => api.runtime?.state?.resolveStateDir?.());
 }
 
+/** The folder that the file tools and the shell of a session start in, as OpenClaw stored it. */
+async function sessionCwd(api: OpenClawPluginApiLike, ctx: ToolHookContext): Promise<string | undefined> {
+  const session = api.runtime?.agent?.session;
+  if (!ctx.sessionKey || !session) return undefined;
+  const query = { sessionKey: ctx.sessionKey, ...(ctx.agentId ? { agentId: ctx.agentId } : {}) };
+  const entry = session.getSessionEntryAsync ? await session.getSessionEntryAsync(query) : session.getSessionEntry?.(query);
+  return typeof entry?.spawnedCwd === 'string' ? entry.spawnedCwd : undefined;
+}
+
 /** The Guard of this process (created on first use). */
 export function getGuard(api: OpenClawPluginApiLike, overrides: Partial<ConstructorParameters<typeof Guard>[0]> = {}): Guard {
   const h = holder();
@@ -61,6 +70,7 @@ export function getGuard(api: OpenClawPluginApiLike, overrides: Partial<Construc
       logger: api.logger,
       hostConfig: () => (h.api ? currentHostConfig(h.api) : undefined),
       stateDir: () => (h.api ? hostStateDir(h.api) : undefined),
+      sessionCwd: async (ctx) => (h.api ? sessionCwd(h.api, ctx) : undefined),
       pluginDir: api.rootDir ?? safe(() => packageRoot()),
       hookTimeoutMs: () => effectiveHookTimeoutMs(h.api ? currentHostConfig(h.api) : undefined),
       ...overrides,

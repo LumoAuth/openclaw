@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **Security:** protected files are recognised in more forms of a path. The Guard now checks each path in every
+  form in which OpenClaw or a program can open it. This covers links, `file:` addresses, `~name`, a leading `@`,
+  the links in `/proc`, wildcards and Windows paths. It also reads the names inside nested arguments. Update the
+  plugin to get these rules.
+- **Security:** a relative path now counts from the folder that the session works in, and from the workspace.
+  Before, only the workspace counted. In a session in a managed worktree, the agent can now work with the files of
+  that worktree.
+- **Security:** more arguments are checked as paths. These are the files that `message`, `pdf`, `view_image` and
+  the image, music and video tools read, and the folder in which `sessions_create`, `sessions_spawn` or
+  `suggest_task` starts a session. `apply_patch` also recognises a file header with blanks before it.
+- **Security:** a call with more arguments or a longer command than the Guard can read now asks you. Before, the
+  Guard did not check the rest.
+- **Security:** commands that are given as a list of words, or as a command with separate arguments, follow the
+  same rules as a command in one text.
+- **Security:** after an approval through LumoAuth, the Guard checks the call once more before it runs. A lock, a
+  suspended agent or a rule that applies only now stops the call, and the approval is not used.
+- **Changed:** a search, copy, move or deletion of a folder that holds a credential store asks first. Examples are
+  your home directory and `/`. Searches inside a project or the workspace do not ask.
+- **Changed:** writing to files from which a coding agent, an editor or Git runs code later asks first. Examples
+  are `.claude/settings.json`, `.mcp.json`, `.vscode/tasks.json` and `.git/hooks`. A shell command that names one
+  of them asks too.
+- **Changed:** reading the environment or the open files of a process in `/proc` asks first, with file tools too.
+- **Changed:** an approval request says how many arguments it does not show, and shows first who gets something,
+  how much and where. It never hides a value that a shell would run. `author`, `keywords` and an argument named
+  `key` are no longer hidden. Of a long `key` value the first 16 characters are shown.
 - **Changed:** approvals through LumoAuth work on every plan, and the agent needs no extra switch in LumoAuth.
   The Guard no longer names a user in the request (`on_behalf_of` is not sent), so LumoAuth asks the agent's
   owner. `approvals: lumoauth` always asks through LumoAuth. `approvals: auto` asks through LumoAuth first, and in

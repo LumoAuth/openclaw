@@ -1,8 +1,11 @@
 import type { ClassifyResult } from './classify.ts';
 import {
   classifyPath,
+  expandVariables,
+  isProcessSecret,
   isSecretFileName,
-  resolvePath,
+  pathForms,
+  reachesProtected,
   toSlashes,
   type GuardEnv,
   type PathClass,
@@ -10,7 +13,7 @@ import {
 } from './paths.ts';
 
 export type RuleLevel = 'deny' | 'approve' | null;
-export type HardRuleClass = PathClass | 'command' | 'tool';
+export type HardRuleClass = PathClass | 'command' | 'tool' | 'tree' | 'limit';
 
 export interface HardRuleResult {
   rule: RuleLevel;
@@ -45,8 +48,10 @@ class Strictest {
   }
 }
 
-/** At most this many path-like shell tokens get the (file system) symlink check. */
-const MAX_REALPATH_TOKENS = 500;
+/** At most this many words, and path-like words, of a shell text are checked. A longer text needs approval (§5.3). */
+const MAX_TOKENS = 20_000;
+const MAX_PATH_TOKENS = 4_000;
+const LIMIT = 'the call holds more than the Guard can check';
 
 const SHELL_SPLIT = /[\s;|&<>()'"`=]+/;
 const PATH_CHAR = 'A-Za-z0-9._-';
@@ -55,11 +60,12 @@ function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** Expand `$HOME`, `${HOME}` everywhere and `~` at the start of a word. */
-export function expandShellHome(text: string, home: string): string {
-  return text
-    .replace(/\$\{HOME\}|\$HOME(?![A-Za-z0-9_])/g, home)
-    .replace(/(^|[\s;|&<>()'"`=:,])~(?=$|[/\s;|&<>()'"`,])/g, `$1${home}`);
+/** Expand the known variables everywhere, and `~` and `~name/` at the start of a word. */
+export function expandShellHome(text: string, env: Pick<GuardEnv, 'home' | 'platform'>): string {
+  return expandVariables(text, env).replace(
+    /(^|[\s;|&<>()'"`=:,[{])~(?:(?=$|[/\\\s;|&<>()'"`,\]}])|[A-Za-z0-9._+-]+(?=[/\\]))/g,
+    (_all, lead: string) => lead + env.home,
+  );
 }
 
 /** Unanchored regex for a protected pattern inside free text (shell or code). */
@@ -100,21 +106,25 @@ export function compileShellRules(rules: PathRules, env: GuardEnv): CompiledShel
   return { substrings: out };
 }
 
-function pathRuleFor(rules: PathRules, env: GuardEnv, abs: string, column: Column, useRealpath: boolean): { rule: RuleLevel; cls: PathClass | null } {
-  let best: { rule: RuleLevel; cls: PathClass | null } = { rule: null, cls: null };
-  const forms = [abs];
-  if (useRealpath && env.realpath) {
-    const real = env.realpath(abs);
-    if (real && real !== abs) forms.push(toSlashes(real));
-  }
+/** §5.1, §5.4: the rules for every form of a path. */
+function offerForms(forms: Iterable<string>, rules: PathRules, column: Column, out: Strictest): void {
   for (const form of forms) {
     const cls = classifyPath(rules, form);
-    if (!cls) continue;
-    const rule = COLUMNS[cls][column];
-    if (RANK[String(rule)]! > RANK[String(best.rule)]!) best = { rule, cls };
-    else if (best.cls === null) best = { rule, cls };
+    if (cls === null) {
+      // A wildcard that can match a protected path: a person looks at it.
+      const reached = reachesProtected(rules, form, false);
+      if (reached) out.offer('approve', 'tree', `can match a ${reached} path`);
+    } else if (column === 'shell' && cls === 'secretFile' && isProcessSecret(form)) {
+      out.offer('approve', 'command', "reads a process's environment or open files");
+    } else out.offer(COLUMNS[cls][column], cls, `path class ${cls}`);
   }
-  return best;
+}
+
+function offerTree(forms: Iterable<string>, rules: PathRules, out: Strictest): void {
+  for (const form of forms) {
+    const reached = reachesProtected(rules, form, true);
+    if (reached) out.offer('approve', 'tree', `works on a folder that holds a ${reached} path`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -136,7 +146,7 @@ const ENV_SET_RE = new RegExp(
   `(?<![A-Za-z0-9_$])(?:${PROTECTED_ENV.join('|')})(?:\\s*=(?!=)|['"]\\s*\\]\\s*=(?!=))` +
     `|(?:setenv|putenv|setdefault|set\\s+-[A-Za-z]*x[A-Za-z]*)\\s*\\(?\\s*['"]?(?:${PROTECTED_ENV.join('|')})(?![A-Za-z0-9_])`,
 );
-const ENVIRON_RE = /\/proc\/[^/\s]+\/environ/;
+const ENVIRON_RE = /\/proc\/[^/\s]+\/(?:task\/[^/\s]+\/)?(?:environ|fd\/)/;
 const PIPE_TO_SHELL_RE =
   /\|\s*(?:(?:sudo|doas|env|exec)\s+(?:-\S+\s+)*)?(?:\S*\/)?(?:sh|bash|zsh|dash|ksh|fish|python[0-9.]*|node|perl|ruby|php)(?![A-Za-z0-9_.-])/;
 const PROCESS_SUBST_SHELL_RE = /(?<![A-Za-z0-9_.-])(?:sh|bash|zsh|source|\.)\s+<\(/;
@@ -170,8 +180,8 @@ function pyPackageName(word: string): string {
   return word.split(/[=<>!~[;@\s]/)[0]!.toLowerCase().replace(/_/g, '-');
 }
 
-/** The command word of a simple command: skip assignments and prefixes such as sudo/env. */
-function commandWord(words: string[]): string | undefined {
+/** The command word of a simple command and its arguments: skip assignments and prefixes such as sudo/env. */
+function commandWord(words: string[]): { name: string; args: string[] } | undefined {
   let i = 0;
   while (i < words.length) {
     const w = words[i]!;
@@ -185,9 +195,22 @@ function commandWord(words: string[]): string | undefined {
       while (i < words.length && words[i]!.startsWith('-')) i++;
       continue;
     }
-    return b;
+    return { name: b, args: words.slice(i + 1) };
   }
   return undefined;
+}
+
+const ALWAYS_TREE = new Set(['mv', 'shred', 'tar', 'zip', '7z', 'rsync', 'rg', 'ag', 'ack']);
+const INTO_LAST = new Set(['mv', 'cp', 'scp', 'rsync']);
+const RECURSIVE_TREE = new Set(['rm', 'cp', 'scp', 'chmod', 'chown', 'chgrp', 'grep', 'egrep', 'fgrep', 'zgrep']);
+const FIND_ACTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir', '-delete', '-x', '-X', '--exec', '--exec-batch']);
+
+/** §5.4: whether a command reads, copies, moves or deletes everything below its paths. */
+function worksOnTree(name: string, args: string[]): boolean {
+  if (ALWAYS_TREE.has(name)) return true;
+  if (name === 'find' || name === 'fd') return args.some((a) => FIND_ACTIONS.has(a));
+  if (!RECURSIVE_TREE.has(name)) return false;
+  return args.some((a) => /^-[A-Za-z]*[rRa]/.test(a) || a === '--recursive' || a === '--archive');
 }
 
 function commandPatterns(text: string, tainted: boolean, out: Strictest): void {
@@ -252,10 +275,10 @@ function commandPatterns(text: string, tainted: boolean, out: Strictest): void {
         if (edits) out.offer('approve', 'command', 'crontab');
       }
     }
-    if (commandWord(words) === 'at') out.offer('approve', 'command', 'at');
+    if (commandWord(words)?.name === 'at') out.offer('approve', 'command', 'at');
   }
 
-  if (ENVIRON_RE.test(text)) out.offer('approve', 'command', "reads a process's environment");
+  if (ENVIRON_RE.test(text)) out.offer('approve', 'command', "reads a process's environment or open files");
   if (tainted) {
     if (PIPE_TO_SHELL_RE.test(text) || PROCESS_SUBST_SHELL_RE.test(text)) out.offer('approve', 'command', 'pipes into a shell or interpreter');
     if (DECODE_RE.test(text) && RUNNER_RE.test(text)) out.offer('approve', 'command', 'decodes and runs');
@@ -272,28 +295,45 @@ export function scanCommand(
   tainted: boolean,
   out: Strictest = new Strictest(),
 ): HardRuleResult {
-  const expanded = expandShellHome(text, env.home);
+  const expanded = expandShellHome(text, env);
 
-  let realpathBudget = MAX_REALPATH_TOKENS;
-  for (const token of expanded.split(SHELL_SPLIT)) {
+  let checked = 0;
+  for (const [index, token] of expanded.split(SHELL_SPLIT).entries()) {
+    if (index >= MAX_TOKENS || checked >= MAX_PATH_TOKENS) {
+      out.offer('approve', 'limit', LIMIT);
+      break;
+    }
     if (!token) continue;
     const pathLike =
-      token.includes('/') || token.startsWith('~') || token.startsWith('.') || isSecretFileName(baseWord(token), rules.caseInsensitive);
+      token.includes('/') ||
+      (rules.windows && token.includes('\\')) ||
+      token.startsWith('~') ||
+      token.startsWith('.') ||
+      isSecretFileName(baseWord(token), rules.caseInsensitive);
     if (!pathLike) continue;
-    const abs = resolvePath(token, workdir, env);
-    const r = pathRuleFor(rules, env, abs, 'shell', realpathBudget-- > 0);
-    if (r.cls) out.offer(r.rule, r.cls, `path class ${r.cls}`);
+    checked++;
+    offerForms(pathForms(token, workdir, env), rules, 'shell', out);
     if (out.denied) return out.result;
   }
 
+  // On Windows a path in code can have `\\` twice for each separator.
+  const searched = rules.windows ? expanded.replace(/[\\/]+/g, '/') : expanded;
   for (const { cls, re } of shell.substrings) {
-    if (re.test(expanded)) {
+    if (re.test(searched)) {
       out.offer('deny', cls, `mentions a ${cls} path`);
       return out.result;
     }
   }
 
   commandPatterns(expanded, tainted, out);
+  for (const words of segments(expanded)) {
+    const command = commandWord(words);
+    if (!command || !worksOnTree(command.name, command.args)) continue;
+    const operands = command.args.filter((a) => !a.startsWith('-'));
+    // The last operand of a copy or a move is the folder that gets the files.
+    if (INTO_LAST.has(command.name) && operands.length > 1) operands.pop();
+    for (const operand of operands) offerTree(pathForms(operand, workdir, env), rules, out);
+  }
   return out.result;
 }
 
@@ -312,11 +352,19 @@ export function evaluateHardRules(
 
   const isShell = (classified.entry?.commandArgs?.length ?? 0) > 0;
   const column: Column = isShell ? 'shell' : c.risk === 'read' ? 'read' : 'write';
-  for (const p of c.paths) {
-    const r = pathRuleFor(rules, env, p, column, true);
-    if (r.cls) out.offer(r.rule, r.cls, `path class ${r.cls}`);
+  offerForms(classified.forms, rules, column, out);
+  if (out.denied) return out.result;
+  // §4.4: a text that does not look like a path counts when it names a guard, hostConfig or secrets path below the workspace.
+  const here = classifyPath(rules, toSlashes(env.otherDirs?.[0] ?? env.workspace));
+  for (const text of classified.otherTexts) {
+    for (const form of pathForms(text, env.workspace, env)) {
+      const cls = classifyPath(rules, form);
+      if (cls !== here && (cls === 'guard' || cls === 'hostConfig' || cls === 'secrets')) out.offer(COLUMNS[cls][column], cls, `path class ${cls}`);
+    }
     if (out.denied) return out.result;
   }
+  offerTree(classified.treePaths, rules, out);
+  if (classified.incomplete) out.offer('approve', 'limit', LIMIT);
 
   for (const text of classified.commands) {
     scanCommand(text, classified.workdir, rules, shell, env, opts.tainted, out);

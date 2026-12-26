@@ -7,9 +7,11 @@ export function loadVector<T = any>(name: string): T {
   return JSON.parse(readFileSync(join(packageRoot(), 'contract', 'vectors', name), 'utf8')) as T;
 }
 
-/** The machine that every vector assumes (contract/vectors/environment.json). */
-export function vectorEnv(overrides: Partial<GuardEnv> = {}): GuardEnv {
-  const e = loadVector('environment.json');
+/** The machine that every vector assumes (contract/vectors/environment.json); `os` "windows" gives the Windows one. */
+export function vectorEnv(overrides: Partial<GuardEnv> = {}, os?: string): GuardEnv {
+  const all = loadVector('environment.json');
+  const windows = os === 'windows';
+  const e = windows ? all.windows : all;
   return {
     home: e.home,
     stateDir: e.openclaw.stateDir,
@@ -18,7 +20,7 @@ export function vectorEnv(overrides: Partial<GuardEnv> = {}): GuardEnv {
     cwd: e.openclaw.cwd,
     guardHome: e.openclaw.guardHome,
     pluginDir: e.openclaw.pluginDir,
-    platform: 'linux',
+    platform: windows ? 'win32' : 'linux',
     extraProtectedPaths: [],
     allowPaths: [],
     realpath: undefined,

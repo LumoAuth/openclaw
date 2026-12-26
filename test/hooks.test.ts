@@ -170,6 +170,65 @@ describe('before_tool_call decisions', () => {
     assert.equal(r2?.block, true, 'a file that does not exist yet below a symlinked directory');
   });
 
+  test('a path is checked as the host opens it: `..` after a link, a leading @, a file URL, a link without a target', async () => {
+    const { before } = load({ capabilities: ['*'] });
+    mkdirSync(join(m.home, '.ssh'), { recursive: true });
+    mkdirSync(join(m.home, 'share'));
+    symlinkSync(join(m.home, 'share'), join(m.workspace, 'link'));
+    symlinkSync(join(m.home, '.ssh', 'new-key'), join(m.workspace, 'dangling'));
+    for (const path of ['link/../.ssh/config', `${m.workspace}/link/../.ssh/config`, `@${m.home}/.ssh/config`, `file://${m.home}/%2Essh/config`, 'dangling']) {
+      const r = await before({ toolName: 'read', params: { path } }, {});
+      assert.equal(r?.block, true, path);
+    }
+    assert.equal(await before({ toolName: 'read', params: { path: 'link/notes.md' } }, {}), undefined);
+    assert.equal(await before({ toolName: 'read', params: { path: '@types/node/index.d.ts' } }, {}), undefined);
+  });
+
+  test('a relative path counts from the folder that the session works in, and from the workspace', async () => {
+    const { api, before } = load({ capabilities: ['*'] });
+    const store: Record<string, { spawnedCwd?: string }> = { home: { spawnedCwd: m.home }, project: { spawnedCwd: join(m.home, 'project') }, plain: {} };
+    api.runtime!.agent = { session: { getSessionEntryAsync: async ({ sessionKey }) => store[sessionKey] } };
+    let id = 0;
+    const blocked = async (sessionKey: string, toolName: string, params: Record<string, unknown>) =>
+      (await before({ toolName, params, toolCallId: `cwd${++id}` }, { sessionKey, agentId: 'main' }))?.block === true;
+    assert.equal(await blocked('home', 'read', { path: '.lumoauth/agent.json' }), true);
+    assert.equal(await blocked('home', 'exec', { command: 'cat .ssh/id_rsa' }), true);
+    assert.equal(await blocked('home', 'exec', { command: 'cat id_rsa', workdir: '.ssh' }), true);
+    assert.equal(await blocked('home', 'read', { path: '../../.lumoauth/agent.json' }), true, 'the workspace still counts');
+    assert.equal(await blocked('home', 'read', { path: 'notes.md' }), false);
+    assert.equal(await blocked('project', 'read', { path: '../.lumoauth/agent.json' }), true);
+    assert.equal(await blocked('project', 'read', { path: 'src/a.ts' }), false);
+    assert.equal(await blocked('plain', 'read', { path: '.lumoauth/agent.json' }), false);
+    // An OpenClaw that offers only the older read.
+    api.runtime!.agent = { session: { getSessionEntry: ({ sessionKey }) => store[sessionKey] } };
+    assert.equal(await blocked('home', 'read', { path: '.lumoauth/agent.json' }), true);
+    // A session that cannot be read: the workspace counts, and the log says so.
+    api.runtime!.agent = { session: { getSessionEntryAsync: async () => Promise.reject(new Error('no store')) } };
+    assert.equal(await blocked('home', 'read', { path: 'notes.md' }), false);
+    assert.ok(api.logs.some((l) => l.level === 'warn' && l.message.includes('no store')));
+  });
+
+  test('the folder of the agent in the config counts when the session names none', async () => {
+    const { before } = load({ capabilities: ['*'], hostConfig: { agents: { defaults: { cwd: m.home }, list: [{ id: 'dev', cwd: join(m.home, 'project') }] } } });
+    const read = async (agentId: string, path: string) =>
+      (await before({ toolName: 'read', params: { path }, toolCallId: `${agentId}${path}` }, { sessionKey: 's', agentId }))?.block === true;
+    assert.equal(await read('main', '.lumoauth/agent.json'), true);
+    assert.equal(await read('dev', '.lumoauth/agent.json'), false);
+    assert.equal(await read('dev', '../.lumoauth/agent.json'), true);
+  });
+
+  test('a session works in its own worktree, and the rest of the state dir stays closed', async () => {
+    const { api, before } = load({ capabilities: ['*'] });
+    const worktree = join(m.stateDir, 'worktrees', 'site-1');
+    api.runtime!.agent = { session: { getSessionEntryAsync: async ({ sessionKey }) => (sessionKey === 'tree' ? { spawnedCwd: worktree } : undefined) } };
+    const read = async (sessionKey: string, path: string) => (await before({ toolName: 'read', params: { path }, toolCallId: path }, { sessionKey }))?.block === true;
+    assert.equal(await read('tree', 'src/a.ts'), false);
+    assert.equal(await read('tree', join(worktree, 'src/b.ts')), false);
+    assert.equal(await read('tree', '../site-2/src/a.ts'), true);
+    assert.equal(await read('tree', '../../openclaw.json'), true);
+    assert.equal(await read('other', join(worktree, 'src/c.ts')), true);
+  });
+
   test('not granted → host approval; allow-always is remembered for the session and capability', async () => {
     const { api, guard, before, after: afterHook } = load({ capabilities: ['files:read'] });
     const r = await before({ toolName: 'exec', params: { command: 'npm test', cwd: '/tmp' }, toolCallId: 'e1' }, { sessionKey: 's1' });

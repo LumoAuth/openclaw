@@ -12,7 +12,7 @@ import { buildPathRules, type GuardEnv, type PathRules } from './core/paths.ts';
 import { RememberedApprovals, TaintTracker } from './core/session-memory.ts';
 import { agentPortalUrl, type GuardConfig } from './config.ts';
 import { GuardHome } from './guard-home.ts';
-import { buildGuardEnv, resolveHostPaths, type HostPaths } from './host/host-env.ts';
+import { buildGuardEnv, resolveHostPaths, runCwdForAgent, type HostPaths } from './host/host-env.ts';
 import type {
   AfterToolCallEvent,
   ApprovalResolution,
@@ -57,6 +57,8 @@ export interface GuardOptions {
   logger?: PluginLogger | undefined;
   /** The live OpenClaw config (openclaw.json). */
   hostConfig?: (() => OpenClawConfigLike | undefined) | undefined;
+  /** The folder that OpenClaw stored for a session, when the session does not work in the workspace. */
+  sessionCwd?: ((ctx: ToolHookContext) => Promise<string | undefined>) | undefined;
   /** process.env by default. */
   env?: NodeJS.ProcessEnv | undefined;
   /** os.homedir() by default. */
@@ -84,6 +86,8 @@ type PushOutcome =
   | { kind: 'approved' }
   | { kind: 'refused' }
   | { kind: 'expired'; where: string }
+  /** Approved, but the Guard stops the call now: a lock, a suspended agent or a hard rule. */
+  | { kind: 'blocked'; decision: Decision; hard: HardRuleResult }
   /** No person could be asked through LumoAuth. `auto` asks in OpenClaw instead. */
   | { kind: 'unavailable'; code: string; text: string }
   /** The call cannot be bound to a LumoAuth approval, or the approval was not released for it. It does not run. */
@@ -426,7 +430,18 @@ export class Guard {
     return paths;
   }
 
-  private rulesFor(config: GuardConfig | null, agentId: string | undefined): { env: GuardEnv; rules: PathRules; shell: CompiledShellRules } {
+  /** The rules for one call, with the folder that its session works in. */
+  private async rulesForCall(config: GuardConfig, ctx: ToolHookContext): Promise<{ env: GuardEnv; rules: PathRules; shell: CompiledShellRules }> {
+    let cwd: string | undefined;
+    try {
+      cwd = await this.opts.sessionCwd?.(ctx);
+    } catch (err) {
+      this.logger.warn(`LumoAuth Guard: the working directory of the session could not be read: ${(err as Error)?.message ?? err}`);
+    }
+    return this.rulesFor(config, ctx.agentId, cwd?.trim() || runCwdForAgent(this.opts.hostConfig?.(), ctx.agentId));
+  }
+
+  private rulesFor(config: GuardConfig | null, agentId?: string, sessionCwd?: string): { env: GuardEnv; rules: PathRules; shell: CompiledShellRules } {
     const hostConfig = this.opts.hostConfig?.();
     const sig = JSON.stringify([
       hostConfig?.agents?.defaults?.workspace,
@@ -438,13 +453,14 @@ export class Guard {
       this.envCache.clear();
       this.envSignature = sig;
     }
-    const key = agentId ?? '';
+    const key = JSON.stringify([agentId, sessionCwd]);
     const hit = this.envCache.get(key);
     if (hit) return hit;
     const env = buildGuardEnv({
       paths: this.hostPaths(hostConfig),
       config: hostConfig,
       agentId,
+      sessionCwd,
       guardHome: this.home.dir,
       pluginDir: this.opts.pluginDir ?? safePackageRoot(),
       extraProtectedPaths: config?.extraProtectedPaths ?? [],
@@ -515,7 +531,7 @@ export class Guard {
     const holdsPrivateData = config.taint.enabled && this.privateData.isTainted(session, nowMs);
 
     // Classification and hard rules.
-    const { env, rules, shell } = this.rulesFor(config, ctx.agentId);
+    const { env, rules, shell } = await this.rulesForCall(config, ctx);
     const classified = classify(this.contract.host, this.contract.mcpVerbs, env, {
       toolName,
       params,
@@ -612,6 +628,37 @@ export class Guard {
       const pushText = withArgs
         ? text
         : approvalText({ classification: c, args: {}, why: REASON_TEXT[decision.reason], hardRule: hardApproval });
+      /** SPEC §11.7: the machine and the agent can change while a person decides, so the call is decided again. */
+      const recheck = async (): Promise<PushOutcome | null> => {
+        const stopped = (again: Decision, hardAgain?: HardRuleResult): PushOutcome => ({ kind: 'blocked', decision: again, hard: hardAgain ?? { rule: null } });
+        if (this.home.isLocked()) return stopped({ outcome: 'block', reason: 'locked', receiptDecision: 'blocked' });
+        const now = this.loadState();
+        if (!now) return stopped({ outcome: 'block', reason: 'not_set_up', receiptDecision: 'blocked' });
+        const machine = await this.rulesForCall(now.config, ctx);
+        const call = classify(this.contract.host, this.contract.mcpVerbs, machine.env, {
+          toolName,
+          params,
+          derivedPaths: Array.isArray(event.derivedPaths) ? event.derivedPaths : undefined,
+        });
+        const tainted = now.config.taint.enabled && this.taint.isTainted(session, this.now());
+        const hardNow = evaluateHardRules(call, machine.rules, machine.shell, machine.env, { tainted });
+        if (hardNow.rule !== 'deny') await this.snapshots.ensureFresh(now.config.refreshSeconds, 5_000);
+        const again = decide({
+          classification: call.classification,
+          hardRule: hardNow.rule,
+          state: { locked: false, setUp: true },
+          snapshot: this.snapshots.view(),
+          tainted,
+          holdsPrivateData: now.config.taint.enabled && this.privateData.isTainted(session, this.now()),
+          config: now.config,
+          serverAllowed,
+        });
+        if (again.outcome === 'block') return stopped(again, hardNow);
+        if (hardNow.rule === 'approve' && (hard.rule !== 'approve' || hard.class !== hardNow.class)) {
+          return { kind: 'stopped', code: 'call_changed', detail: 'new_rule', text: 'A rule that the owner was not shown protects this call now' };
+        }
+        return null;
+      };
       const push = await this.pushApproval(
         st,
         base,
@@ -623,7 +670,9 @@ export class Guard {
           args: withArgs ? approvalArgumentLines({ args: decidedArgs, commandArgs: classified.entry?.commandArgs }) : [],
         },
         binding,
+        recheck,
       );
+      if (push.kind === 'blocked') return this.blocked(base, decidedTool, c.capability, push.decision, { hard: push.hard, classified, config });
       if (push.kind === 'approved') {
         // LumoAuth released the approval for this exact call. The host runs the private copy.
         this.allowRan(base, callKey, decidedTool, c.capability, 'approved', decision.reason, classified, session, config);
@@ -867,6 +916,7 @@ export class Guard {
     callKey: string,
     info: { classification: { capability: string; risk: string; server: string | null }; why: string; args: string[] },
     binding: CallBinding,
+    recheck: () => Promise<PushOutcome | null>,
   ): Promise<PushOutcome> {
     const config = st.config;
     // An approval that cannot be redeemed releases nothing, so nobody is asked for one.
@@ -957,7 +1007,10 @@ export class Guard {
           continue;
         }
         // Outside the poll's own error handling: the redemption is tried once, and its failure ends the call.
-        if (status === 'approved') return await this.redeemApproved(st, token, bound, binding.unchanged);
+        if (status === 'approved') {
+          // An approval is not used for a call that the Guard stops now.
+          return (await recheck()) ?? (await this.redeemApproved(st, token, bound, binding.unchanged));
+        }
         if (status === 'denied') return { kind: 'refused' };
         if (status === 'expired') return { kind: 'expired', where };
       }
@@ -1172,7 +1225,7 @@ export function classLabel(cls: string | undefined): string {
     case 'secretFile':
       return 'a secret file (.env, key or certificate)';
     case 'persistence':
-      return 'a shell start-up file or an autostart entry';
+      return 'a file that can run code later';
     case 'command':
       return 'an OpenClaw admin command, a change to OpenClaw or its plugins, or stopping OpenClaw';
     case 'tool':

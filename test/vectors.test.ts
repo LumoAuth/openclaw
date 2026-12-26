@@ -65,12 +65,16 @@ describe('vectors/classify.json (host openclaw)', () => {
 describe('vectors/hard-rules.json (host openclaw)', () => {
   for (const c of loadVector('hard-rules.json').cases.filter((x: any) => x.host === 'openclaw')) {
     test(c.id, () => {
-      const classified = classify(contract.host, contract.mcpVerbs, env, {
+      const machine = c.os ? vectorEnv({}, c.os) : env;
+      const machineRules = c.os ? buildPathRules(machine) : rules;
+      const machineShell = c.os ? compileShellRules(machineRules, machine) : shell;
+      const params = c.fill ? { [c.fill.argument]: Array(c.fill.count).fill(c.fill.value), ...c.args } : c.args;
+      const classified = classify(contract.host, contract.mcpVerbs, machine, {
         toolName: c.tool,
-        params: c.args,
+        params,
         derivedPaths: c.derivedPaths,
       });
-      const r = evaluateHardRules(classified, rules, shell, env, { tainted: c.tainted === true });
+      const r = evaluateHardRules(classified, machineRules, machineShell, machine, { tainted: c.tainted === true });
       assert.equal(r.rule, c.expected.rule, `rule (got class ${r.class}: ${r.detail})`);
       if (c.expected.rule !== null) assert.equal(r.class, c.expected.class);
     });
@@ -111,7 +115,7 @@ describe('vectors/decide.json', () => {
 });
 
 describe('vectors/approval-text.json', () => {
-  for (const c of loadVector('approval-text.json').cases) {
+  for (const c of loadVector('approval-text.json').cases.filter((x: any) => !x.declared)) {
     test(c.id, () => {
       const entry = findCatalogTool(contract.host, c.classification.tool);
       const t = approvalText({

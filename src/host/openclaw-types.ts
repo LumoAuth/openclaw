@@ -142,6 +142,24 @@ export interface PluginRuntimeLike {
     mutateConfigFile?: (params: ConfigMutationParams) => Promise<unknown>;
   };
   state?: { resolveStateDir?: () => string };
+  agent?: {
+    session?: {
+      getSessionEntryAsync?: (params: SessionEntryQuery) => Promise<SessionEntryLike | undefined>;
+      /** The older form of the same read. OpenClaw removes it in 2027. */
+      getSessionEntry?: (params: SessionEntryQuery) => SessionEntryLike | undefined;
+    };
+  };
+}
+
+export interface SessionEntryQuery {
+  sessionKey: string;
+  agentId?: string;
+}
+
+/** What OpenClaw stores about one session, as far as the Guard reads it. */
+export interface SessionEntryLike {
+  /** The working directory of the session, when it is not the workspace. */
+  spawnedCwd?: string;
 }
 
 export interface OpenClawPluginApiLike {
