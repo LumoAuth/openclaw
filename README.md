@@ -227,7 +227,7 @@ Only the agent's owner can answer, and the first answer counts.
 While a call waits, `openclaw lumoauth status` says where you can answer it. It also shows the address of the page where the owner answers after signing in.
 
 Approval through the inbox and the app is available on every LumoAuth plan, and the agent needs no extra switch.
-Slack and Discord approval channels are part of the Agent Governance add-on. Set them up in LumoAuth under **Integrations → Approval channels**.
+Slack and Discord approval channels are part of every LumoAuth plan too. Set them up in LumoAuth under **Integrations → Approval channels**.
 Each request counts as one of the approval requests that your plan includes each month. A paid plan has no monthly limit.
 
 The inbox sends no notification, so a request that reached only the inbox waits until the owner opens it.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Documentation:** Slack and Discord approval channels are part of every LumoAuth plan. The README and the
+  release notes say so. The plugin's code did not change.
+
 ## 1.0.0 — 2026-12-26
 
 - **Security:** protected files are recognised in more forms of a path. The Guard now checks each path in every
@@ -36,7 +39,7 @@
   behalf of its owner.
 - **Changed:** where a request goes. It always appears in the owner's approvals inbox in LumoAuth. LumoAuth also
   sends it to the LumoAuth app when the owner has it, and to Slack or Discord when an approval channel is set up.
-  Approval channels are part of the Agent Governance add-on. While a call waits, the log, `status` and `/lumoauth`
+  Approval channels are part of every LumoAuth plan. While a call waits, the log, `status` and `/lumoauth`
   show the address of the page where the owner answers after signing in.
 - **Changed:** the inbox sends no notification. With `approvals: lumoauth`, the Guard waits for the answer in
   the inbox. With `approvals: auto`, the Guard asks in OpenClaw for that call at once when the request reached
